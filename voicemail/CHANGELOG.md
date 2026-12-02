@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.11 — 2026-12-02
+
+- **One call, one notice.**  The phone-agent gateway opens a fresh session for every tool call and may not know the caller, so each `update_call` or `request_callback` became its own call row and its own email and push (11 notices for one call on 1 Dec).  Caller-less tool calls now join the caller-less row that is still active (4-minute window), and a finished Telnyx recording adopts that row, so the agent's message and the recording are one call and one notice.  Rows with a caller ID, a conversation id or a Telnyx link are never joined.
+- **Redacted GDIT notice.**  Replaces the content-free notice.  When `gdit_work_copy` is on and `person.bryson` is in the Work zone (unchanged trigger), the pinned work address gets the caller's name (or "number ending ####"), whether a voicemail was left, the 24-hour ET time, and one short neutral purpose sentence.  Text about family, health, VA matters, the home address, money or accounts, and classified or government work is dropped (`gdit_redact.py`); if nothing safe is left the purpose is "Personal call; see Proton."  The sender re-checks the finished text, and full transcripts still go only to the CallCatch inbox and Proton.
+- Options, schema, and the Telnyx settings are unchanged.
+
 ## 0.8.10 — 2026-11-26
 
 - Style only. CallCatch surfaces use `#2a2a2a` (`--raise`) and `#393939` (`--raise-2`). Type is `#f5f5f5`, muted type is `#c8c8c8`, and links are `#6d8ee8`. Selected filters are a raised chip with `#6d8ee8` text and a `#3e6ae1` edge, not a light pill. Inputs are `#333333`.

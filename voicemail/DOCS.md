@@ -372,8 +372,7 @@ inbox.  Prose uses two spaces after periods.
 
 Off by default (`gdit_work_copy: false`).  Do not turn this on until a later
 explicit go-live.  Full transcripts still go only to the CallCatch inbox and
-Proton.  When the option is on, CallCatch may send a content-free missed-call
-notice to a pinned work address, only after the Proton notice, and only while
+Proton.  When the option is on, CallCatch may send a redacted call notice (0.8.11) to a pinned work address, only after the Proton notice, and only while
 Bryson is physically in the Home Assistant Work zone.
 
 ### Gates
@@ -407,19 +406,28 @@ the Proton pin.  `mail_to` still accepts only `proton.me` and
 `protonmail.com`.  A distinct AgentMail category and Idempotency-Key
 (`callcatch-gdit-<ref>`) keep the two messages from crossing.
 
-### Content-free template
+### Redacted template (0.8.11)
 
 The body carries only:
 
-- the line `Missed call`
+- `Call from {name}`, where the name is the caller's plain name, or `number ending ####`
+  when the name is missing, unusual, or would be redacted
 - `Voicemail left: Yes` or `Voicemail left: No` (the same recording
-  rule as the Proton notice: a recording file, `has_audio`, or a verbatim
-  transcript timestamp)
+  rule as the Proton notice)
 - the time in 24-hour America/New_York, for example `Tue Nov 24, 17:15 ET`
+- `Purpose:` one short neutral sentence from what the caller said, or
+  `Personal call; see Proton.` when nothing safe is left
 
-The subject is `Missed call at {time} ET`.  It has no name, number or last-4,
-transcript, summary, audio, or link.  The earlier redacted-transcript work
-copy (contact name or "A caller", plus a Proton pointer) is retired.
+The subject is `Call from {name} at {time} ET`.  Anything about family, health or
+VA matters, the home address, money or accounts, or classified or government work
+is removed before sending, any run of four or more digits is dropped, and the
+sender checks the finished text again.  No full number, transcript, audio, or link.
+A synthetic notice is marked `TEST:`.
+
+The private words (family and other personal names, the home street and city, bank
+names) are not in the repository.  They come from the `gdit_redact_words` option
+(comma-separated).  While that option is empty the notice fails closed: the label is
+`number ending ####` and the purpose is `Personal call; see Proton.`
 
 Logs print a reason code only.  Names, numbers, and the work address are
 never logged.
