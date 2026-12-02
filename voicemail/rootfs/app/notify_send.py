@@ -183,28 +183,41 @@ def build_agentmail_body(payload: dict, recipient: str) -> dict | None:
 
 
 def gdit_notice_is_clean(subject: str, text: str, html: str) -> bool:
-    """True only for the content-free missed-call notice."""
+    """True only for the pinned redacted work notice (0.8.11).
+
+    Shape: caller label, voicemail yes/no, time, one purpose sentence.  The label
+    and purpose are re-checked against gdit_redact here, so a payload that was not
+    built by notify_render cannot carry family, health, VA, address, money or
+    classified text."""
     import re
 
-    if not re.fullmatch(r"Missed call at [0-2]\d:[0-5]\d ET", subject):
-        return False
-    if not re.fullmatch(
-        r"Missed call\n\nVoicemail left: (Yes|No)\n\nTime: [A-Za-z]{3} [A-Za-z]{3} \d{1,2}, [0-2]\d:[0-5]\d ET",
+    import gdit_redact
+
+    m = re.fullmatch(
+        r"(TEST: )?Call from (?P<label>[^\n]{1,60})\n\nVoicemail left: (?:Yes|No)\n\n"
+        r"Time: [A-Za-z]{3} [A-Za-z]{3} \d{1,2}, [0-2]\d:[0-5]\d ET\n\nPurpose: (?P<purpose>[^\n]{1,160})",
         text,
-    ):
+    )
+    if not m:
+        return False
+    label, purpose = m.group("label"), m.group("purpose")
+    if not gdit_redact.label_is_safe(label) or not gdit_redact.purpose_is_safe(purpose):
+        return False
+    prefix = "TEST: " if text.startswith("TEST: ") else ""
+    if not re.fullmatch(re.escape(prefix) + r"Call from " + re.escape(label) + r" at [0-2]\d:[0-5]\d ET", subject):
         return False
     lowered = html.lower()
     if "href=" in lowered or "http:" in lowered or "https:" in lowered or "tel:" in lowered:
         return False
-    if "proton" in lowered or "@" in html or "number ending" in lowered:
+    if "proton" in lowered.replace("see proton", "") or "@" in html or "<img" in lowered or "<script" in lowered:
         return False
-    if "missed call" not in lowered or "voicemail left:" not in lowered:
+    if "voicemail left:" not in lowered or "purpose:" not in lowered:
         return False
     return True
 
 
 def build_gdit_agentmail_body(payload: dict, recipient: str) -> dict | None:
-    """The content-free GDIT notice, or None if the payload does not match the pinned route."""
+    """The redacted GDIT notice, or None if the payload does not match the pinned route."""
     to = payload.get("to")
     if not isinstance(to, list) or to != [recipient] or not gdit_recipient_allowed(recipient):
         return None
