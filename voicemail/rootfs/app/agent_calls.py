@@ -65,6 +65,7 @@ STATE_WAIT_HOOK = "awaiting_hook"
 STATE_WAIT_REC = "awaiting_recording"
 STATE_FINAL = "final"
 MATCH_WINDOW_S = 120
+ORPHAN_JOIN_S = 240  # 0.8.11: caller-less agent tool calls of one call share one row
 
 
 def now_ts() -> float:
@@ -583,6 +584,35 @@ class AgentCalls:
                 self._write(data)
         return done
 
+    @staticmethod
+    def _is_orphan(row: dict) -> bool:
+        """An unfinished agent row with no caller ID, conversation id or Telnyx link."""
+        if not isinstance(row, dict) or row.get("state") == STATE_FINAL:
+            return False
+        if (row.get("fields") or {}).get("caller_id") or row.get("conversation_id"):
+            return False
+        return not (row.get("telnyx_session") or row.get("telnyx_recording"))
+
+    def find_orphan_open(self, window_s: int = ORPHAN_JOIN_S) -> str:
+        """Key of the newest unfinished caller-less row active within ``window_s``, or "".
+
+        The agent gateway opens a fresh session for every tool call and may not
+        know the caller, so each update_call / request_callback would otherwise
+        become its own call row and its own notice (0.8.11).  Calls on this line
+        do not overlap, so the caller-less row that is still active is the same call."""
+        clock = now_ts()
+        best, best_ts = "", 0.0
+        with exclusive_lock(self.lock_path):
+            for key, row in self._read()["calls"].items():
+                if not self._is_orphan(row):
+                    continue
+                last = float(row.get("last_activity") or row.get("created_at") or 0)
+                if clock - last > window_s:
+                    continue
+                if last > best_ts:
+                    best, best_ts = key, last
+        return best
+
     def find_open_by_caller(self, number: str, window_s: int = 3600) -> str:
         """Hook correlation fallback: newest unfinished call from that number."""
         num = clean_number(number)
@@ -694,6 +724,23 @@ class AgentCalls:
             if start and anchor and abs(anchor - start) > MATCH_WINDOW_S:
                 continue
             delta = abs(anchor - start) if start and anchor else abs(now - float(row.get("created_at") or now))
+            if delta < score:
+                best, score = key, delta
+        if best:
+            return best
+        # 0.8.11: the agent never saw a caller ID, so its row has none.  Adopt the
+        # caller-less row that was active while this recording ran, so the recording
+        # and the agent's message become one call and one notice.
+        end = float(info.get("end_ts") or 0) or now
+        for key, row in calls.items():
+            if not self._is_orphan(row):
+                continue
+            created = float(row.get("created_at") or 0)
+            last = float(row.get("last_activity") or created)
+            lo = (start - 30) if start else (now - 900)
+            if created < lo or created > end + 30:
+                continue
+            delta = abs(created - start) if start else abs(now - last)
             if delta < score:
                 best, score = key, delta
         return best
