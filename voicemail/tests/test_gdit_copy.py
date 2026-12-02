@@ -17,6 +17,15 @@ ROOT = pathlib.Path(__file__).resolve().parents[1] / "rootfs" / "app"
 sys.path.insert(0, str(ROOT))
 
 import gdit_copy  # noqa: E402
+import gdit_redact  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _private_words():
+    """Synthetic private deny-list (the real one lives in the add-on option, never in the repo)."""
+    gdit_redact.set_private_words("Zed, Anaya, Rowan, Pinecrest")
+    yield
+    gdit_redact.set_private_words("")
 import notify_outbox  # noqa: E402
 import notify_render  # noqa: E402
 import notify_send  # noqa: E402
@@ -119,27 +128,55 @@ def test_voicemail_left_uses_has_audio_rule_for_agent_rows():
     assert gdit_copy.voicemail_left(None) is False
 
 
-def test_content_free_notice_has_no_name_number_transcript_or_link():
-    mail = notify_render.gdit_email(_row())
-    assert mail["subject"] == "Missed call at 17:15 ET"
-    assert mail["text"] == "Missed call\n\nVoicemail left: Yes\n\nTime: Tue Nov 24, 17:15 ET"
-    assert "Voicemail left: Yes" in mail["html"]
+def test_redacted_notice_has_name_time_and_neutral_purpose_only():
+    mail = notify_render.gdit_email(_row(fields={"reason": "Wants to confirm pickup for Saturday afternoon."}))
+    assert mail["subject"] == "Call from Jordan Hale at 17:15 ET"
+    assert mail["text"] == ("Call from Jordan Hale\n\nVoicemail left: Yes\n\nTime: Tue Nov 24, 17:15 ET"
+                            "\n\nPurpose: Wants to confirm pickup for Saturday afternoon.")
     assert "Time: Tue Nov 24, 17:15 ET" in mail["html"]
     blob = mail["subject"] + mail["text"] + mail["html"]
-    assert "Jordan" not in blob
-    assert "Hale" not in blob
-    assert "555" not in blob
-    assert "0142" not in blob
-    assert "Saturday" not in blob
+    assert "555" not in blob and "0142" not in blob
     assert "transcript" not in blob.lower()
-    assert "http" not in blob.lower()
-    assert "href=" not in blob.lower()
+    assert "http" not in blob.lower() and "href=" not in blob.lower()
     assert "proton" not in blob.lower()
     assert "@" not in mail["text"] and "@" not in mail["html"]
     assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
-    empty = notify_render.gdit_email(_row(has_audio=False, transcript="", summary=""))
+    empty = notify_render.gdit_email(_row(has_audio=False, transcript="", summary="", fields={"reason": ""}))
     assert "Voicemail left: No" in empty["text"]
-    assert empty["subject"] == "Missed call at 17:15 ET"
+    assert "Purpose: Personal call; see Proton." in empty["text"]
+
+
+def test_redaction_removes_family_health_va_address_money_and_government_text():
+    sample = _row(fields={"caller_name": "Pat Testcaller",
+                          "reason": "Calling about the fence quote.  Zed has a doctor appointment at 12 Pinecrest Way."},
+                  summary="")
+    mail = notify_render.gdit_email(sample, test=True)
+    assert mail["subject"] == "TEST: Call from Pat Testcaller at 17:15 ET"
+    assert "Purpose: Calling about the fence quote." in mail["text"]
+    blob = (mail["subject"] + mail["text"] + mail["html"]).lower()
+    for banned in ("zed", "doctor", "appointment", "12", "pinecrest", "address"):
+        assert banned not in blob
+    assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
+    # Nothing safe left: the fixed fallback line.
+    all_bad = notify_render.gdit_email(_row(fields={"reason": "Zed's doctor appointment at 12 Pinecrest Way"}, summary=""))
+    assert "Purpose: Personal call; see Proton." in all_bad["text"]
+    for bad in ("Anaya has a school form", "Rowan called about the VA claim", "wire the money to my account",
+                "about the SCIF badge", "my home address is on the card", "call 410-555-0142 about it"):
+        assert gdit_redact.safe_purpose(bad) == gdit_redact.FALLBACK_PURPOSE, bad
+    # A family or medical name is never used as the label.
+    assert gdit_redact.safe_label("Rowan Howe", CALLER) == "number ending 0142"
+    assert gdit_redact.safe_label("Dr Smith Office", CALLER) == "number ending 0142"
+    assert gdit_redact.safe_label("", "") == "unknown caller"
+
+
+def test_sender_rechecks_redaction_and_pins_shape():
+    mail = notify_render.gdit_email(_row(fields={"reason": "Wants to confirm pickup."}))
+    bad_text = mail["text"].replace("Wants to confirm pickup.", "Zed has a doctor appointment.")
+    assert notify_send.gdit_notice_is_clean(mail["subject"], bad_text, mail["html"]) is False
+    old = "Missed call\n\nVoicemail left: Yes\n\nTime: Tue Nov 24, 17:15 ET"
+    assert notify_send.gdit_notice_is_clean("Missed call at 17:15 ET", old, mail["html"]) is False
+    assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"] + "\n\nextra", mail["html"]) is False
+    assert notify_send.gdit_notice_is_clean("Call from Someone Else at 17:15 ET", mail["text"], mail["html"]) is False
 
 
 def test_legacy_redacted_payload_is_refused():
@@ -274,7 +311,7 @@ async def test_option_default_off_is_quiet_disabled(monkeypatch, tmp_path, caplo
         agentmail_inbox="callcatch-test@agentmail.to",
     )
     assert mod.GDIT_WORK_COPY is False
-    assert mod.VERSION == "0.8.10"
+    assert mod.VERSION == "0.8.11"
     async with TestClient(TestServer(mod.make_app())) as client:
         app = client.server.app
         sent = []
@@ -331,9 +368,9 @@ async def test_sent_after_proton_enqueues_and_sends_gdit(monkeypatch, tmp_path, 
             if job["kind"] == "gdit":
                 payload = job["payload"]
                 assert payload["to"] == [gdit_copy.GDIT_RECIPIENT]
-                assert payload["subject"] == "Missed call at 17:15 ET" or payload["subject"].startswith("Missed call at ")
+                assert payload["subject"].startswith("Call from ") and payload["subject"].endswith(" ET")
                 assert "Voicemail left:" in payload["text"]
-                assert "Jordan" not in payload["text"]
+                assert "Purpose:" in payload["text"]
                 assert "555" not in payload["text"]
                 assert "http" not in payload.get("html", "").lower()
             return True, "sent", False
@@ -636,3 +673,14 @@ def test_docs_and_changelog_omit_the_work_address():
     assert gdit_copy.GDIT_RECIPIENT not in changelog
     assert "gdit.com" not in docs
     assert "gdit.com" not in changelog
+
+
+def test_unconfigured_private_list_fails_closed_to_number_label_and_fallback():
+    gdit_redact.set_private_words("")
+    assert gdit_redact.configured() is False
+    assert gdit_redact.safe_purpose("Calling about the fence quote.") == gdit_redact.FALLBACK_PURPOSE
+    assert gdit_redact.safe_label("Jordan Hale", CALLER) == "number ending 0142"
+    mail = notify_render.gdit_email(_row())
+    assert mail["subject"].startswith("Call from number ending 0142 at ")
+    assert "Purpose: Personal call; see Proton." in mail["text"]
+    assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
