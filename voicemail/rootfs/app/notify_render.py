@@ -360,26 +360,35 @@ def voicemail_left_label(row: dict) -> str:
     return "Yes" if gdit_copy.voicemail_left(row) else "No"
 
 
-def gdit_email(row: dict) -> dict:
-    """Content-free work notice.  No name, number, transcript, audio, or link."""
+def gdit_email(row: dict, test: bool = False) -> dict:
+    """Redacted work notice (0.8.11): caller label, time, voicemail yes/no, one neutral sentence.
+
+    No number beyond the last four digits, no transcript, audio, or link.  Family,
+    health, VA, address, money and classified or government text is dropped
+    (gdit_redact).  ``test`` marks a synthetic notice with a TEST prefix."""
+    import gdit_redact
     from gdit_copy import GDIT_RECIPIENT
 
+    f = row.get("fields") or {}
+    label = gdit_redact.safe_label(f.get("caller_name") or "", f.get("callback_number") or f.get("caller_id") or "")
+    purpose = gdit_redact.safe_purpose(f.get("reason") or "", row.get("summary") or "")
     when_short = time_et_short(row.get("created_at") or 0)
     when = when_et(row.get("created_at") or 0)
     left = voicemail_left_label(row)
-    subject = f"Missed call at {when_short}"[:SUBJECT_MAX]
-    text = f"Missed call\n\nVoicemail left: {left}\n\nTime: {when}"
-    safe_left = html.escape(left)
-    safe_when = html.escape(when)
+    prefix = "TEST: " if test else ""
+    subject = f"{prefix}Call from {label} at {when_short}"[:SUBJECT_MAX]
+    text = (f"{prefix}Call from {label}\n\nVoicemail left: {left}\n\nTime: {when}\n\nPurpose: {purpose}")
+    safe_label_h, safe_left, safe_when, safe_purpose_h = (html.escape(x) for x in (label, left, when, purpose))
     body_html = (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1"></head>'
         '<body style="margin:0;background:#ffffff;color:#111111;'
         "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif\">"
         '<div style="max-width:520px;margin:0 auto;padding:24px 18px">'
-        '<p style="margin:0 0 14px;font-size:16px;line-height:1.45">Missed call</p>'
+        f'<p style="margin:0 0 14px;font-size:16px;line-height:1.45">{prefix}Call from {safe_label_h}</p>'
         f'<p style="margin:0 0 14px;font-size:16px;line-height:1.45">Voicemail left: {safe_left}</p>'
-        f'<p style="margin:0;font-size:16px;line-height:1.45">Time: {safe_when}</p>'
+        f'<p style="margin:0 0 14px;font-size:16px;line-height:1.45">Time: {safe_when}</p>'
+        f'<p style="margin:0;font-size:16px;line-height:1.45">Purpose: {safe_purpose_h}</p>'
         "</div></body></html>"
     )
     ref = str(row.get("ref") or "")

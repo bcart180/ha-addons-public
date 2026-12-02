@@ -33,6 +33,7 @@ import contacts_sync
 import drive_backend
 import freebusy
 import gdit_copy
+import gdit_redact
 import inbox_store
 import legacy_import
 import notify_outbox
@@ -45,7 +46,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.8.10"
+VERSION = "0.8.11"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -132,6 +133,8 @@ AGENTMAIL_API_KEY = str(OPTS.get("agentmail_api_key") or "")
 SENDER_DOMAIN_SETUP = bool(OPTS.get("agentmail_domain_setup", False))
 PANEL_BASE_URL = str(OPTS.get("panel_base_url") or "").strip()  # blank: email names the sidebar, no link
 EMAIL_FULL_NUMBER = bool(OPTS.get("email_full_number", False))  # off: last 4 only (opt-in at install)
+GDIT_REDACT_WORDS = str(OPTS.get("gdit_redact_words") or "")  # private deny-list; never in the repo
+_GDIT_WORDS_N = gdit_redact.set_private_words(GDIT_REDACT_WORDS)
 GDIT_WORK_COPY = bool(OPTS.get("gdit_work_copy", False))  # off: no work-hours copy (opt-in later)
 PUSH_SERVICE = str(OPTS.get("push_service") or "").strip()
 if PUSH_SERVICE.startswith("notify."):
@@ -2161,6 +2164,9 @@ async def api_agent_call(request: web.Request) -> web.Response:
         found = calls.find_by_start(hint, start) if (start and hint) else ""
     if not found and hint:
         found = calls.find_telnyx_caller(hint, start)
+    if not found and not hint and not conv:
+        # 0.8.11: caller-less tool calls of one call share one row (one notice per call).
+        found = calls.find_orphan_open()
     key = found or key
     try:
         if op == "touch":
