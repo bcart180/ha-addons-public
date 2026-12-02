@@ -26,12 +26,13 @@ NEW_OPTIONS = (
     "contacts_sync_interval_min",
     "contacts_drop_import",
     "gdit_work_copy",
+    "gdit_redact_words",
 )
 
 
 def test_slug_version_and_blank_player():
     assert "\nslug: voicemail\n" in CONFIG
-    assert 'version: "0.8.10"' in CONFIG
+    assert 'version: "0.8.11"' in CONFIG
     assert 'media_player: ""' in CONFIG
     assert "bedroom_homepod" not in CONFIG
     assert "HomePod" not in CONFIG

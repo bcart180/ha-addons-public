@@ -948,3 +948,59 @@ def test_percent_local_part_refused_in_code_and_schema():
     cfg = (pathlib.Path(__file__).resolve().parents[1] / "config.yaml").read_text()
     line = next(x for x in cfg.splitlines() if x.strip().startswith("mail_to:"))
     assert "%" not in line
+
+
+# --- 0.8.11: caller-less tool calls of one call are one row, one notice ------
+
+@pytest.mark.asyncio
+async def test_callerless_tool_calls_share_one_row_and_one_notice(mod):
+    """The gateway opens a fresh session per tool call with no caller ID: still one call."""
+    async with TestClient(TestServer(mod.make_app())) as client:
+        app = client.server.app
+        calls, _ = mod.ensure_agent(app)
+        refs = set()
+        for n in range(5):
+            st, body = await _call(client, "touch", key(f"sess-{n}"),
+                                   fields={"caller_name": "Pat Testcaller", "reason": f"update {n}"})
+            assert st == 200
+            refs.add(body["ref"])
+        st, body = await _call(client, "final", key("sess-final"), kind="callback",
+                               fields={"callback_requested": True})
+        refs.add(body["ref"])
+        assert len(refs) == 1
+        assert len(calls.all()) == 1
+
+
+@pytest.mark.asyncio
+async def test_recording_adopts_callerless_agent_row_single_notice(mod, monkeypatch):
+    monkeypatch.setattr(mod, "CAPTURE_ON", True)           # production: the agent waits for the recording
+    async with TestClient(TestServer(mod.make_app())) as client:
+        app = client.server.app
+        calls, _ = mod.ensure_agent(app)
+        st, body = await _call(client, "touch", key("s1"), fields={"caller_name": "Pat Testcaller", "reason": "fence quote"})
+        st, body = await _call(client, "final", key("s2"), kind="message", fields={"reason": "fence quote"})
+        row = calls.all()[0]
+        start = float(row["created_at"]) - 5
+        res = calls.apply_capture({"recording_id": "rec-1", "session": "sess-1", "caller": CALLER,
+                                   "start_ts": start, "end_ts": start + 60, "duration_s": 60,
+                                   "transcript": "Caller: hi, about the fence quote", "file": "a" * 32 + ".wav"})
+        assert len(calls.all()) == 1                      # no second row for the recording
+        assert res["row"]["ref"] == row["ref"]
+        assert res["row"]["fields"]["caller_id"] == CALLER
+        assert res["row"]["fields"]["caller_name"] == "Pat Testcaller"
+        assert res["notify"] is True
+        again = calls.apply_capture({"recording_id": "rec-1", "session": "sess-1", "caller": CALLER,
+                                     "start_ts": start, "end_ts": start + 60, "duration_s": 60,
+                                     "transcript": "Caller: hi", "file": "a" * 32 + ".wav"})
+        assert again["notify"] is False
+
+
+def test_orphan_join_ignores_final_old_and_known_caller_rows(mod, tmp_path):
+    calls = agent_calls.AgentCalls(tmp_path / "calls.json")
+    calls.touch(key("known"), {"caller_name": "Known"}, caller_hint=CALLER)
+    assert calls.find_orphan_open() == ""                 # has a caller ID: never joined
+    calls.touch(key("orphan"), {"caller_name": "Pat"})
+    assert calls.find_orphan_open() == key("orphan")
+    row = calls.get(key("orphan"))
+    calls.sweep(180, False, 120, now=row["last_activity"] + 181)   # finalized by timeout
+    assert calls.find_orphan_open() == ""                 # final rows are not reopened
