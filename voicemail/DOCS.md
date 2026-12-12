@@ -591,3 +591,12 @@ The step is safe to run again:
 4. Once the domain is `VERIFIED`, create the inbox `callcatch@callcatch.brysoncarter.com` if it does not already exist.
 
 A domain that is already registered with inbound mail or extra subdomains turned on is left as it is: CallCatch does not update it, does not verify it, and does not create the inbox.  A second run does not create a second domain or a second inbox.  CallCatch does not change DNS and does not call Cloudflare.  Publish the records yourself at the DNS host.  Until the domain is verified, email can still be sent from an allowlisted `callcatch…@agentmail.to` inbox.  The Proton recipient pin is unchanged.
+
+
+## Email through Proton Bridge on the Mac mini (0.8.12)
+
+Set mail_backend: smtp and fill the smtp_* options.  Proton Bridge listens on 127.0.0.1 only, so the Mac mini runs a small relay (LaunchAgent home.arpa.callcatch-smtp-relay) that listens on one LAN address, accepts only the Home Assistant host, and pipes bytes to Bridge.  TLS is end to end between CallCatch and Bridge (STARTTLS), and CallCatch pins the Bridge certificate (smtp_tls_sha256), so the relay never sees the Bridge password or the message.  Get the fingerprint on the Mac mini with:
+
+    echo | openssl s_client -starttls smtp -connect 127.0.0.1:1025 2>/dev/null | openssl x509 -noout -fingerprint -sha256
+
+The username and password come from Bridge, Mailbox details (not the Proton account password).

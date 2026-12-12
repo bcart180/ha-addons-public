@@ -555,6 +555,31 @@ def turns_from_stt(result: dict, channels: str) -> str:
     return unlabeled
 
 
+def caller_speech(result: Any, channels: str, text: str) -> bool:
+    """True when the caller said something (0.8.12 no-transcript drop rule).
+
+    False for an empty transcript, for a labeled transcript with no "Caller:"
+    words, and for a dual-channel recording where only one channel has speech
+    and that speech is the assistant greeting (the caller hung up during the
+    greeting).  Anything ambiguous counts as caller speech, so a real message
+    is never dropped by this check.
+    """
+    body = str(text or "").strip()
+    if not body:
+        return False
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    labeled = [ln for ln in lines if re.match(r"^(Caller|Assistant):", ln)]
+    if labeled and len(labeled) == len(lines):
+        return any(ln.startswith("Caller:") and ln[len("Caller:"):].strip() for ln in labeled)
+    if str(channels).lower() == "dual" and isinstance(result, dict):
+        chans = [ch for ch in (result.get("channels") or []) if isinstance(ch, dict)]
+        if len(chans) == 2:
+            spoken = [ch for ch in chans if _detection_tokens(ch)]
+            if len(spoken) == 1 and _opening_match(_detection_tokens(spoken[0])):
+                return False
+    return True
+
+
 def interpret_fetch(result: Any, *, content_type: str = "", http_status: int = 0) -> tuple[str, bytes]:
     """Return (error, body).  error is empty when the bytes are acceptable audio."""
     if isinstance(result, dict):
@@ -611,6 +636,8 @@ def _blank_job(jid: str, now: float) -> dict:
         "sha256": "",
         "transcript": "",
         "empty_speech": False,
+        "no_speech": False,
+        "dropped": False,
         "ref": "",
         "deleted": "",
         "tries": 0,
@@ -636,6 +663,9 @@ class Capture:
         # One bad id empties the list (fail closed), the same rule as the option parser.
         self.allowed = allowed if allowed and all(CONNECTION_RE.fullmatch(c) for c in allowed) else frozenset()
         self.skipped = 0
+        # 0.8.12: async hooks for a failed / recovered remote delete (server wires HA alerts).
+        self.on_delete_failed: Callable[[dict], Awaitable[Any]] | None = None
+        self.on_delete_recovered: Callable[[dict], Awaitable[Any]] | None = None
 
     def connection_allowed(self, value: Any) -> bool:
         """True only for a non-empty allowlist that names this connection id."""
@@ -760,6 +790,8 @@ class Capture:
             dst["hangup"] = True
         if src.get("empty_speech"):
             dst["empty_speech"] = True
+        if src.get("no_speech"):
+            dst["no_speech"] = True
         if src.get("url") and not dst.get("url"):
             dst["url"] = src["url"]
             dst["url_at"] = src.get("url_at") or 0
@@ -963,6 +995,16 @@ class Capture:
             final.unlink(missing_ok=True)
             raise OSError("recording short write")
         return name, hashlib.sha256(blob).hexdigest()
+
+    def _delete_ready(self, job: dict) -> bool:
+        """Persisted call, or a no-speech drop whose local copy is already gone."""
+        if job.get("dropped"):
+            with exclusive_lock(self.lock_path):
+                disk = self._read()["jobs"].get(job.get("id") or "")
+            if not isinstance(disk, dict) or not disk.get("dropped"):
+                return False
+            return not disk.get("file") and not disk.get("transcript") and not disk.get("ref")
+        return self.persisted(job)
 
     def persisted(self, job: dict) -> bool:
         """True only when the audio bytes and the transcript are on disk."""
@@ -1220,7 +1262,8 @@ class Capture:
             out = []
             for jid, job in self._read()["jobs"].items():
                 if (isinstance(job, dict) and job.get("state") == "dead" and not job.get("ref")
-                        and not job.get("surfaced") and self.connection_allowed(job.get("connection_id"))):
+                        and not job.get("surfaced") and not job.get("dropped")
+                        and self.connection_allowed(job.get("connection_id"))):
                     out.append(jid)
             return out
 
@@ -1239,7 +1282,8 @@ class Capture:
         return False
 
     async def advance(self, net: Any, attach: Callable[[dict], Awaitable[str]], now: float | None = None,
-                      delete_gate: str = "hold") -> list[str]:
+                      delete_gate: str = "hold",
+                      drop: Callable[[dict], Awaitable[bool]] | None = None) -> list[str]:
         """Move every due job as far as it can.  One recording becomes one attach."""
         clock = now_ts() if now is None else now
         codes: list[str] = []
@@ -1250,11 +1294,12 @@ class Capture:
                 await self._surface_dead(job, attach)
                 codes.append("recording dead")
         for jid in self._due(clock):
-            codes.extend(await self._advance_one(jid, net, attach, clock, delete_gate))
+            codes.extend(await self._advance_one(jid, net, attach, clock, delete_gate, drop))
         return codes
 
     async def _advance_one(self, jid: str, net: Any, attach: Callable[[dict], Awaitable[str]], clock: float,
-                           delete_gate: str = "hold") -> list[str]:
+                           delete_gate: str = "hold",
+                           drop: Callable[[dict], Awaitable[bool]] | None = None) -> list[str]:
         job = self._lease(jid, clock)
         if job is None:
             return []
@@ -1291,6 +1336,11 @@ class Capture:
                         await self._surface_if_dead(jid, attach)
                         return codes
                     continue
+                if state == "attach" and fresh.get("no_speech") and drop is not None:
+                    if await self._step_drop(jid, fresh, drop, clock):
+                        codes.append("recording dropped-no-speech")
+                        continue
+                    fresh = self.get(jid) or fresh
                 if state == "attach":
                     err = await self._step_attach(jid, fresh, attach, clock)
                     codes.append("recording " + (err or "attached"))
@@ -1385,12 +1435,15 @@ class Capture:
         else:
             seconds = int(job.get("duration_s") or 0) or seconds
         empty = not text
+        no_speech = empty or not caller_speech(result, str(job.get("channels") or "single"), text)
         if empty:
             text = empty_notice(seconds)
         self._update(jid, lambda j: j.update(
-            transcript=text, empty_speech=empty, duration_s=seconds, state="attach", next_at=0, last_error="",
+            transcript=text, empty_speech=empty, no_speech=no_speech, duration_s=seconds, state="attach",
+            next_at=0, last_error="",
         ))
-        log.info("recording transcribed empty=%s from=%s", "yes" if empty else "no", last4(job.get("from") or ""))
+        log.info("recording transcribed empty=%s caller_speech=%s from=%s", "yes" if empty else "no",
+                 "no" if no_speech else "yes", last4(job.get("from") or ""))
         return ""
 
     async def _step_attach(self, jid: str, job: dict, attach: Callable[[dict], Awaitable[str]], clock: float) -> str:
@@ -1410,6 +1463,69 @@ class Capture:
         log.info("recording attached ref=%s", ref)
         return ""
 
+    async def _step_drop(self, jid: str, job: dict, drop: Callable[[dict], Awaitable[bool]], clock: float) -> bool:
+        """No caller speech (0.8.12): no row, no store, no push, no email.
+
+        drop() returns False when the call row already holds content from
+        another source (agent notes, a reason, a callback request); that call
+        is kept and attached normally.  When dropped, the local audio and the
+        job's transcript, caller and URL are blanked at once, then the job
+        goes to the gated remote delete.
+        """
+        current = dict(self.get(jid) or job)
+        try:
+            dropped = bool(await drop(current))
+        except Exception as exc:  # noqa: BLE001 - an error keeps the call (no data loss)
+            log.warning("recording drop %s", type(exc).__name__)
+            return False
+        if not dropped:
+            log.info("recording no-speech kept (call has other content)")
+            return False
+        name = str(current.get("file") or "")
+        if name:
+            self.unlink(name)
+            path = self._safe_file(name)
+            if path is not None and path.exists():
+                log.error("recording drop unlink-failed (retention sweep will remove it)")
+
+        def blank(j: dict) -> None:
+            j.update(dropped=True, transcript="", url="", file="", bytes=0, sha256="", cnam="",
+                     ref="", state="delete", next_at=0, last_error="")
+            j["from"] = ""
+        self._update(jid, blank)
+        log.info("recording dropped no-speech (not stored, not notified)")
+        return True
+
+    async def _delete_failed(self, jid: str, code: str) -> None:
+        """Loud, never silent (0.8.12): error log plus the on_delete_failed hook."""
+        job = self.get(jid) or {}
+        terminal = job.get("state") == "dead"
+        rid = str(job.get("recording_id") or "")
+        log.error("recording telnyx-delete FAILED code=%s tries=%s terminal=%s rec=%s", code,
+                  int(job.get("tries") or 0), "yes" if terminal else "no", rid[:8] or "none")
+        repeat = (job.get("delete_alerted") and job.get("delete_alert_code") == code
+                  and not terminal and code == "no-key")
+        self._update(jid, lambda j: j.update(delete_alerted=True, delete_alert_code=code))
+        hook = self.on_delete_failed
+        if hook is None or repeat:
+            # SA L3: a missing key retries forever; alert once per code, then on terminal.
+            return
+        try:
+            await hook({"recording_id": rid, "ref": str(job.get("ref") or ""), "code": code,
+                        "tries": int(job.get("tries") or 0), "terminal": terminal,
+                        "dropped": bool(job.get("dropped"))})
+        except Exception as exc:  # noqa: BLE001 - the error log above already fired
+            log.error("recording telnyx-delete alert-failed %s", type(exc).__name__)
+
+    async def _delete_recovered(self, jid: str) -> None:
+        job = self.get(jid) or {}
+        if not job.get("delete_alerted") or self.on_delete_recovered is None:
+            return
+        try:
+            await self.on_delete_recovered({"recording_id": str(job.get("recording_id") or "")})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("recording telnyx-delete recover-notice %s", type(exc).__name__)
+
     async def _step_delete(self, jid: str, job: dict, net: Any, clock: float, delete_gate: str = "hold") -> str:
         current = self.get(jid) or job
         # Never delete a recording from a connection outside the allowlist.
@@ -1417,7 +1533,7 @@ class Capture:
                 and self.connection_allowed(job.get("connection_id"))):
             self._update(jid, lambda j: self._close_skipped(j, clock))
             return SKIP_ERROR
-        if not self.persisted(current):
+        if not self._delete_ready(current):
             self._fail(jid, "persist", clock)
             return "persist"
         # Remote delete only when the same dry_run gate that sends mail is explicitly off,
@@ -1442,6 +1558,7 @@ class Capture:
         deleter = getattr(net, "delete", None)
         if deleter is None:
             self._fail(jid, "no-key", clock)
+            await self._delete_failed(jid, "no-key")
             return "no-key"
         # Re-check right before the remote call, against the stored job.
         if not self.connection_allowed((self.get(jid) or {}).get("connection_id")):
@@ -1450,9 +1567,10 @@ class Capture:
         rid = str(current.get("recording_id") or "")
         if not ID_RE.fullmatch(rid):
             self._fail(jid, "delete-no-id", clock, terminal=True)
+            await self._delete_failed(jid, "delete-no-id")
             return "delete-no-id"
         # Re-check the durable write immediately before the remote delete.
-        if not self.persisted(self.get(jid) or current):
+        if not self._delete_ready(self.get(jid) or current):
             self._fail(jid, "persist", clock)
             return "persist"
         try:
@@ -1462,9 +1580,11 @@ class Capture:
             ok = False
         if not ok:
             self._fail(jid, "delete", clock)
+            await self._delete_failed(jid, "delete")
             return "delete"
         self._update(jid, lambda j: j.update(deleted="yes", state="done", done_at=clock, lease_until=0))
-        log.info("recording telnyx-deleted ref=%s", current.get("ref"))
+        log.info("recording telnyx-deleted ref=%s", current.get("ref") or ("dropped" if current.get("dropped") else ""))
+        await self._delete_recovered(jid)
         return ""
 
     async def _surface_if_dead(self, jid: str, attach: Callable[[dict], Awaitable[str]]) -> None:
@@ -1473,8 +1593,11 @@ class Capture:
             await self._surface_dead(job, attach)
 
     async def _surface_dead(self, job: dict, attach: Callable[[dict], Awaitable[str]]) -> None:
-        """A terminal failure still becomes one call row.  The remote copy stays."""
-        if job.get("ref") or job.get("surfaced"):
+        """A terminal failure still becomes one call row.  The remote copy stays.
+
+        Never for a dropped no-transcript job (SA H1): its failed delete is
+        alerted by _delete_failed, not turned into a call row or notice."""
+        if job.get("ref") or job.get("surfaced") or job.get("dropped"):
             return
         if not self.connection_allowed(job.get("connection_id")):
             return

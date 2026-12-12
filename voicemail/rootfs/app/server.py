@@ -37,6 +37,7 @@ import gdit_redact
 import inbox_store
 import legacy_import
 import notify_outbox
+import smtp_send
 import notify_render
 import notify_send
 import sender_domain
@@ -46,7 +47,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.8.11"
+VERSION = "0.8.12"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -88,6 +89,7 @@ for _secret_key in (
     "icloud_apple_id",
     "agent_token",
     "agentmail_api_key",
+    "smtp_password",
     "telnyx_api_key",
     "xai_api_key",
 ):
@@ -119,7 +121,7 @@ FREEBUSY_CALENDARS = freebusy.parse_calendars(OPTS.get("freebusy_calendars", "ca
 FREEBUSY_WINDOW = freebusy.parse_window(OPTS.get("freebusy_window", "08:00-18:00"))
 # G1: one deterministic mail route (AgentMail REST), no LLM drain.
 MAIL_BACKEND = str(OPTS.get("mail_backend") or "off").strip()
-if MAIL_BACKEND not in ("off", "agentmail"):
+if MAIL_BACKEND not in ("off", "agentmail", "smtp"):
     MAIL_BACKEND = "off"
 MAIL_TO = notify_send.parse_recipient(OPTS.get("mail_to", ""))  # one Proton address, or ""
 _inbox = str(OPTS.get("agentmail_inbox") or "").strip().lower()
@@ -127,8 +129,24 @@ AGENTMAIL_INBOX = _inbox if notify_send.sender_allowed(_inbox) else ""
 if _inbox and not AGENTMAIL_INBOX:
     # Value not echoed.  Only the CallCatch sender allowlist may send.
     logging.getLogger("voicemail").warning("agentmail_inbox refused: not on the CallCatch sender allowlist; email off")
-MAIL_FROM = AGENTMAIL_INBOX
 AGENTMAIL_API_KEY = str(OPTS.get("agentmail_api_key") or "")
+# 0.8.12: SMTP through Proton Bridge on the Mac mini (rule 7).  Private host only,
+# TLS always, Bridge certificate pinned by SHA-256, From = Bryson's Proton address.
+SMTP = smtp_send.Config(
+    host=str(OPTS.get("smtp_host") or ""),
+    port=_int_opt("smtp_port", 1026, 1, 65535),
+    security=str(OPTS.get("smtp_security") or "starttls").strip().lower(),
+    username=str(OPTS.get("smtp_username") or ""),
+    password=str(OPTS.get("smtp_password") or ""),
+    from_addr=str(OPTS.get("smtp_from") or ""),
+    from_name=str(OPTS.get("smtp_from_name") or smtp_send.DEFAULT_NAME),
+    pin=str(OPTS.get("smtp_tls_sha256") or ""),
+    timeout=_int_opt("smtp_timeout_s", 20, 5, 60),
+)
+if MAIL_BACKEND == "smtp" and SMTP.problem():
+    # Code only; no value is echoed.
+    logging.getLogger("voicemail").warning("smtp not ready: %s; email off", SMTP.problem())
+MAIL_FROM = SMTP.from_addr if MAIL_BACKEND == "smtp" else AGENTMAIL_INBOX
 # Off: do not register a domain or create an inbox.  The key stays in this process.
 SENDER_DOMAIN_SETUP = bool(OPTS.get("agentmail_domain_setup", False))
 PANEL_BASE_URL = str(OPTS.get("panel_base_url") or "").strip()  # blank: email names the sidebar, no link
@@ -671,7 +689,8 @@ async def ha_call_service(
         "Authorization": f"Bearer {_supervisor_token()}",
         "Content-Type": "application/json",
     }
-    async with session.post(url, headers=hdr, json=data or {}) as resp:
+    # SA L4 (0.8.12): bounded, so a hung HA cannot stall the capture loop in an alert hook.
+    async with session.post(url, headers=hdr, json=data or {}, timeout=ClientTimeout(total=10)) as resp:
         try:
             body = await resp.json(content_type=None)
         except Exception:
@@ -681,6 +700,8 @@ async def ha_call_service(
 
 _EVENT_TYPE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 CALLBACK_EVENT = "callcatch_callback_requested"
+# 0.8.12: the only other event this App may fire (a failed Telnyx delete).  Payload has no PII.
+ALLOWED_EVENTS = frozenset({CALLBACK_EVENT, "callcatch_telnyx_delete_failed"})
 
 
 def _log_safe(message: str) -> None:
@@ -733,7 +754,7 @@ def _masked_from(item: dict) -> str:
 
 async def ha_fire_event(session: ClientSession | None, event_type: str, data: dict) -> tuple[int, Any]:
     """POST one Home Assistant event. This never places a call."""
-    if event_type != CALLBACK_EVENT or not _EVENT_TYPE.fullmatch(event_type):
+    if event_type not in ALLOWED_EVENTS or not _EVENT_TYPE.fullmatch(event_type):
         return 400, {"ok": False, "error": "bad-event"}
     vid = str((data or {}).get("voicemail_id") or "")[:80]
     if not _in_ha():
@@ -1787,6 +1808,8 @@ def mail_ready() -> bool:
 
     A filled-in inbox that is not on the sender allowlist is not ready.
     """
+    if MAIL_BACKEND == "smtp":
+        return bool(MAIL_TO) and not SMTP.problem()
     return (
         MAIL_BACKEND == "agentmail"
         and bool(MAIL_TO and AGENTMAIL_INBOX and AGENTMAIL_API_KEY)
@@ -1854,7 +1877,10 @@ def build_senders(app: web.Application) -> dict:
         return _box(app).get("session")
 
     senders: dict = {}
-    if mail_ready():
+    if mail_ready() and MAIL_BACKEND == "smtp":
+        # Proton only.  The GDIT work copy is not offered on this route.
+        senders["email"] = smtp_send.smtp_sender(SMTP, MAIL_TO)
+    elif mail_ready():
         senders["email"] = notify_send.agentmail_sender(session, AGENTMAIL_INBOX, AGENTMAIL_API_KEY, MAIL_TO)
         if GDIT_WORK_COPY:
             async def presence_check():
@@ -2103,6 +2129,12 @@ async def deliver_final(app: web.Application, row: dict) -> None:
         # Nothing at all was captured (no caller id either): not a real call.
         _log_safe(f"agent final ref={ref} empty, not notified")
         return
+    if not row.get("capture_failed") and not agent_calls.AgentCalls.has_speech(row):
+        # Bryson's rule (2026-12-11): no transcript means no ping, no alert, and no
+        # row in CallCatch or Home Assistant.  A caller id alone is not a message.
+        _calls.set_dropped(ref, True)
+        _log_safe(f"agent final ref={ref} no transcript, not stored, not notified")
+        return
     apply_caller_identity(app, row)
     _calls.patch_fields(ref, row.get("fields") or {})
     item = agent_item(row)
@@ -2282,8 +2314,67 @@ def ensure_capture(app: web.Application) -> telnyx_capture.Capture:
     cap = box.get("capture")
     if cap is None:
         cap = telnyx_capture.Capture(data_dir(), allowed_connections=TELNYX_CONNECTION_IDS)
+        cap.on_delete_failed = lambda info: telnyx_delete_alert(app, info)
+        cap.on_delete_recovered = lambda info: telnyx_delete_recovered(app, info)
         box["capture"] = cap
     return cap
+
+
+DELETE_ALERT_EVENT = "callcatch_telnyx_delete_failed"
+DELETE_ALERT_ID = "callcatch_telnyx_delete_failed"
+
+
+def _delete_alert_id(recording_id: str) -> str:
+    stem = re.sub(r"[^a-z0-9]", "", str(recording_id or "").lower())[:8] or "unknown"
+    return f"{DELETE_ALERT_ID}_{stem}"
+
+
+async def telnyx_delete_alert(app: web.Application, info: dict) -> None:
+    """A failed Telnyx delete is loud (0.8.12): HA persistent notification + event.
+
+    One notification per recording (same id is replaced, not stacked).  No
+    caller number, name or transcript: only a short recording id prefix, the
+    error code, the attempt count and whether CallCatch will retry."""
+    rid = str((info or {}).get("recording_id") or "")
+    code = re.sub(r"[^a-z0-9_-]", "", str((info or {}).get("code") or "delete").lower())[:40] or "delete"
+    tries = int((info or {}).get("tries") or 0)
+    terminal = bool((info or {}).get("terminal"))
+    short = re.sub(r"[^a-z0-9]", "", rid.lower())[:8] or "unknown"
+    nxt = ("CallCatch gave up.  The recording is still stored at Telnyx and must be removed by hand."
+           if terminal else "CallCatch will retry automatically.")
+    message = (f"CallCatch could not delete Telnyx recording {short} (code {code}, attempt {tries}).  "
+               f"{nxt}  Check the CallCatch log.")
+    session = _box(app).get("session")
+    if session is None:
+        log.error("recording telnyx-delete alert no-session rec=%s", short)
+        return
+    status, _ = await ha_call_service(session, "persistent_notification", "create", {
+        "notification_id": _delete_alert_id(rid),
+        "title": "CallCatch: Telnyx recording delete failed",
+        "message": message,
+    })
+    if not 200 <= int(status) < 300:
+        log.error("recording telnyx-delete alert notify http %s rec=%s", status, short)
+    await ha_fire_event(session, DELETE_ALERT_EVENT,
+                        {"recording": short, "code": code, "tries": tries, "terminal": terminal})
+
+
+async def telnyx_delete_recovered(app: web.Application, info: dict) -> None:
+    """A later retry deleted it: clear that recording's notification."""
+    session = _box(app).get("session")
+    if session is None:
+        return
+    await ha_call_service(session, "persistent_notification", "dismiss",
+                          {"notification_id": _delete_alert_id(str((info or {}).get("recording_id") or ""))})
+
+
+async def drop_capture(app: web.Application, job: dict) -> bool:
+    """Bryson's rule (2026-12-11): no transcript means no ping, no alert, no row, nothing in HA."""
+    calls, _outbox = ensure_agent(app)
+    dropped = calls.drop_capture(_capture_info(job))
+    if dropped:
+        log.info("recording no-speech dropped: not stored, not notified")
+    return dropped
 
 
 def _capture_info(job: dict) -> dict:
@@ -2313,6 +2404,11 @@ async def attach_capture(app: web.Application, job: dict) -> str:
     if not row:
         return ""
     if res.get("notify"):
+        await deliver_final(app, row)
+    elif res.get("late") and res.get("changed") and row.get("dropped_no_transcript"):
+        # The caller-id-only row was never stored or notified; this is its first real content.
+        calls.set_dropped(str(row.get("ref") or ""), False)
+        row.pop("dropped_no_transcript", None)
         await deliver_final(app, row)
     elif res.get("late") and res.get("changed"):
         await deliver_late(app, row)
@@ -2345,7 +2441,8 @@ async def capture_tick(app: web.Application, net: Any = None, force: bool = Fals
         delete_gate = await notify_gate(app)
     except Exception:  # noqa: BLE001
         delete_gate = "hold"
-    codes.extend(await cap.advance(use, lambda job: attach_capture(app, job), delete_gate=delete_gate))
+    codes.extend(await cap.advance(use, lambda job: attach_capture(app, job), delete_gate=delete_gate,
+                                   drop=lambda job: drop_capture(app, job)))
     if loop_now - float(box.get("capture_sweep_at") or 0) >= 3600:
         box["capture_sweep_at"] = loop_now
         cap.sweep_retention()
@@ -2401,6 +2498,31 @@ async def follow_gdit(app: web.Application, row: dict, proton: str) -> str:
     return "ok"
 
 
+async def email_failed_alert(app: web.Application, rec: dict) -> None:
+    """A transcript email that will not be retried is loud (0.8.12).
+
+    HA persistent notification only: the CallCatch ref and a short code.  No
+    caller, number, transcript, host or address.  One per ref (replaced)."""
+    ref = str((rec or {}).get("ref") or "")
+    ref = ref if notify_send.REF_RE.fullmatch(ref) else ""
+    code = re.sub(r"[^a-z0-9_-]", "", str((rec or {}).get("last_code") or "failed").lower())[:40] or "failed"
+    log.error("notify email FAILED (not retried) ref=%s code=%s", ref or "none", code)
+    session = _box(app).get("session")
+    if session is None:
+        return
+    try:
+        status, _ = await ha_call_service(session, "persistent_notification", "create", {
+            "notification_id": f"callcatch_email_failed_{(ref or 'unknown').lower().replace('-', '_')}",
+            "title": "CallCatch: transcript email failed",
+            "message": (f"The transcript email for {ref or 'a call'} could not be sent (code {code}) and will "
+                        f"not be retried.  The call is still in the CallCatch panel."),
+        })
+        if not 200 <= int(status) < 300:
+            log.error("notify email alert http %s", status)
+    except Exception as exc:  # noqa: BLE001 - the error log above already fired
+        log.error("notify email alert %s", type(exc).__name__)
+
+
 async def agent_tick(app: web.Application) -> None:
     calls, outbox = ensure_agent(app)
     for row in calls.sweep(AGENT_INACTIVITY_S, HOOK_EXPECTED, HOOK_GRACE_S,
@@ -2445,6 +2567,8 @@ async def agent_tick(app: web.Application) -> None:
         elif rec.get("status") != "sent":
             log.warning("notify %s attempt=%s code=%s status=%s", rec.get("kind"), rec.get("attempts"),
                         rec.get("last_code"), rec.get("status"))
+            if rec.get("kind") == "email" and rec.get("status") == "dead":
+                await email_failed_alert(app, rec)
     if pending_gdit:
         for rec in await outbox.pump_once(senders):
             if rec.get("kind") == "gdit" and rec.get("status") == "sent":

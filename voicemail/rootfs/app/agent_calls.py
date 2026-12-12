@@ -59,6 +59,9 @@ START_MIN, START_MAX = 1577836800, 4102444800  # 2020-01-01 .. 2100-01-01 UTC
 SPEAKERS = {"caller": "caller", "user": "caller", "customer": "caller", "agent": "agent", "assistant": "agent"}
 MAX_ROWS = 500
 KEEP_FINAL_S = 30 * 24 * 3600
+# SA M1 (0.8.12): a no-transcript row (caller id only) is kept just long enough for a
+# late recording to join it, then pruned.  It is never shown or notified meanwhile.
+KEEP_DROPPED_S = 6 * 3600
 
 STATE_OPEN = "open"
 STATE_WAIT_HOOK = "awaiting_hook"
@@ -242,6 +245,9 @@ class AgentCalls:
         for key in list(calls):
             row = calls[key]
             if row.get("state") == STATE_FINAL and now - float(row.get("finalized_at") or now) > KEEP_FINAL_S:
+                del calls[key]
+            elif (row.get("dropped_no_transcript")
+                  and now - float(row.get("finalized_at") or row.get("created_at") or now) > KEEP_DROPPED_S):
                 del calls[key]
         if len(calls) > MAX_ROWS:
             finals = sorted(
@@ -744,6 +750,76 @@ class AgentCalls:
             if delta < score:
                 best, score = key, delta
         return best
+
+    @staticmethod
+    def has_content(row: dict) -> bool:
+        """True when a row holds anything a person said or asked for (0.8.12).
+
+        A caller id, CNAM or timing alone is not content.  Used by the
+        no-transcript drop rule: such a call is not stored and not notified."""
+        if not isinstance(row, dict):
+            return False
+        if row.get("dropped_no_transcript"):
+            return AgentCalls.has_speech(row)
+        if row.get("state") == STATE_FINAL or row.get("notified"):
+            return True
+        return AgentCalls.has_speech(row)
+
+    def set_dropped(self, ref: str, value: bool) -> None:
+        """Flag a finalized row that was not stored or notified (no transcript)."""
+        want = str(ref or "")
+        if not want:
+            return
+        with exclusive_lock(self.lock_path):
+            data = self._read()
+            for row in data["calls"].values():
+                if isinstance(row, dict) and str(row.get("ref") or "") == want:
+                    if value:
+                        row["dropped_no_transcript"] = True
+                    else:
+                        row.pop("dropped_no_transcript", None)
+                    self._write(data)
+                    return
+
+    @staticmethod
+    def has_speech(row: dict) -> bool:
+        """Content only (state ignored): a transcript, notes, turns, summary or a stated field."""
+        if not isinstance(row, dict):
+            return False
+        if row.get("transcript") or row.get("notes") or row.get("turns") or row.get("summary"):
+            return True
+        if row.get("hook_received") or row.get("recording_parts"):
+            return True
+        f = row.get("fields") or {}
+        return any(f.get(k) for k in ("reason", "callback_number", "caller_name", "callback_requested",
+                                      "message", "urgency"))
+
+    def drop_capture(self, info: Any) -> bool:
+        """No-speech recording (0.8.12).  True = drop it: no row is kept.
+
+        Finds the call row this recording would join.  A row with content is
+        kept (False) and the recording attaches normally.  A content-free row
+        (caller id only) is removed so the sweep never finalizes it into a
+        missed-call notice."""
+        if not isinstance(info, dict):
+            return False
+        recording_id = str(info.get("recording_id") or "")
+        session = str(info.get("session") or "")
+        now = now_ts()
+        with exclusive_lock(self.lock_path):
+            data = self._read()
+            calls = data["calls"]
+            key = self._match_capture(calls, {"recording_id": recording_id, "session": session,
+                                              "caller": clean_number(info.get("caller")),
+                                              "start_ts": float(info.get("start_ts") or 0),
+                                              "end_ts": float(info.get("end_ts") or 0)}, now)
+            if not key:
+                return True
+            if self.has_content(calls.get(key) or {}):
+                return False
+            calls.pop(key, None)
+            self._write(data)
+            return True
 
     def apply_capture(self, info: Any) -> dict:
         """Attach one Telnyx capture to exactly one call row.  Finalizes once.
