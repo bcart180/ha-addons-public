@@ -1,5 +1,5 @@
 name: CallCatch
-version: "0.8.11"
+version: "0.8.12"
 slug: voicemail
 description: Your Personalized Voicemail. iPhone-style house inbox (list + detail) via Supervisor ingress
 url: https://github.com/bcart180/ha-addons-public/tree/main/voicemail
@@ -56,6 +56,15 @@ options:
   agentmail_inbox: ""
   agentmail_api_key: ""
   agentmail_domain_setup: false
+  smtp_host: ""
+  smtp_port: 1026
+  smtp_security: starttls
+  smtp_username: ""
+  smtp_password: ""
+  smtp_from: ""
+  smtp_from_name: "Bryson Carter"
+  smtp_tls_sha256: ""
+  smtp_timeout_s: 20
   email_full_number: false
   gdit_work_copy: false
   gdit_redact_words: ""
@@ -98,11 +107,20 @@ schema:
   hook_grace_s: int(0,900)
   freebusy_calendars: str
   freebusy_window: match(^\d{1,2}:\d{2}-\d{1,2}:\d{2}$)
-  mail_backend: list(off|agentmail)
+  mail_backend: list(off|agentmail|smtp)
   mail_to: match(^[A-Za-z0-9._+\-]{1,64}@(proton\.me|protonmail\.com)$)?
   agentmail_inbox: match(^(?:callcatch[a-z0-9._\-]{0,55}@agentmail\.to|callcatch@callcatch\.brysoncarter\.com)$)?
   agentmail_api_key: password?
   agentmail_domain_setup: bool
+  smtp_host: str?
+  smtp_port: int(1,65535)?
+  smtp_security: list(starttls|ssl)?
+  smtp_username: str?
+  smtp_password: password?
+  smtp_from: match(^[A-Za-z0-9._+\-]{1,64}@(proton\.me|protonmail\.com)$)?
+  smtp_from_name: match(^[A-Za-z][A-Za-z .'\-]{0,62}$)?
+  smtp_tls_sha256: match(^[0-9A-Fa-f:]{64,95}$)?
+  smtp_timeout_s: int(5,60)?
   email_full_number: bool
   gdit_work_copy: bool
   gdit_redact_words: str?

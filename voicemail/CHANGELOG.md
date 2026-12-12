@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.12 — 2026-12-11
+
+- No transcript, no message (Bryson, 2026-12-11): a recording with no caller speech (empty transcript, or only the assistant greeting on a dual-channel recording) is not stored in CallCatch, not published to Home Assistant, and sends no push or email.  The local audio and the job's transcript and caller are blanked at once, and the Telnyx copy goes to the same gated remote delete (only when the notify dry-run switch is explicitly off and telnyx_delete_remote is on).  A call where the agent took a message is kept.  A caller-id-only call that finalizes on timeout is also not stored or notified.
+- Failed Telnyx deletes are loud: every failed remote delete logs an ERROR line and raises a Home Assistant persistent notification (one per recording, no number, name or transcript) plus a callcatch_telnyx_delete_failed event.  The notification says whether CallCatch will retry or gave up, and is dismissed when a retry succeeds.
+- The App may fire exactly two HA events: callcatch_callback_requested and callcatch_telnyx_delete_failed.
+- New email route mail_backend: smtp, for Proton Bridge on the Mac mini (rule 7).  Host must be a private IPv4 address or a .home.arpa / .local name; TLS always (STARTTLS required before login, or implicit SSL); the self-signed Bridge certificate is pinned by SHA-256 and checked before AUTH; From is a Proton address with display name "Bryson Carter"; recipient stays pinned to Proton.  Transient errors (connect, timeout, 4xx) retry with the outbox backoff; auth, recipient, pin and 5xx are permanent.  Password is a password option, kept in the secret scrubber, never logged.  The GDIT copy is not offered on this route.
+- A transcript email that ends dead (any route) raises one HA persistent notification with the CallCatch ref and a short code only.
+- SA gate fixes: a dropped no-transcript job whose remote delete goes terminal never surfaces as a failed-capture row or notice (H1); caller-id-only dropped rows are pruned after 6 hours (M1); the greeting-only check looks only at the first 15 words (L1); a failed local unlink on drop is logged (L2); a missing Telnyx key alerts once per code instead of every retry (L3); HA service calls time out after 10 s (L4).
+
 ## 0.8.11 — 2026-12-02
 
 - **One call, one notice.**  The phone-agent gateway opens a fresh session for every tool call and may not know the caller, so each `update_call` or `request_callback` became its own call row and its own email and push (11 notices for one call on 1 Dec).  Caller-less tool calls now join the caller-less row that is still active (4-minute window), and a finished Telnyx recording adopts that row, so the agent's message and the recording are one call and one notice.  Rows with a caller ID, a conversation id or a Telnyx link are never joined.

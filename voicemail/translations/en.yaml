@@ -138,8 +138,10 @@ configuration:
   mail_backend:
     name: Email route
     description: >-
-      off, or agentmail (direct HTTPS to the AgentMail API, no agent or
-      routine in between).  Gmail is never used.
+      off, agentmail (direct HTTPS to the AgentMail API), or smtp (Proton
+      Bridge on the Mac mini through its LAN relay; TLS and a pinned Bridge
+      certificate are required).  No agent or routine in between.  Gmail is
+      never used.
   mail_to:
     name: Email to
     description: >-
@@ -155,6 +157,36 @@ configuration:
   agentmail_api_key:
     name: AgentMail API key
     description: Password field.  Never logged.
+  smtp_host:
+    name: SMTP host (Proton Bridge relay)
+    description: Private IPv4 address or a .home.arpa / .local name only.  Public hosts are refused.
+  smtp_port:
+    name: SMTP port
+    description: The Mac mini relay port (default 1026).
+  smtp_security:
+    name: SMTP TLS mode
+    description: starttls (Bridge default, required before login) or ssl.
+  smtp_username:
+    name: SMTP username
+    description: The Bridge mailbox username (Mailbox details in Proton Bridge).
+  smtp_password:
+    name: SMTP password
+    description: The Bridge-generated password (not the Proton account password).  Password field.  Never logged.
+  smtp_from:
+    name: From address
+    description: Bryson's Proton address (proton.me or protonmail.com).
+  smtp_from_name:
+    name: From display name
+    description: Default "Bryson Carter".
+  smtp_tls_sha256:
+    name: Bridge certificate SHA-256
+    description: >-
+      SHA-256 fingerprint of the Proton Bridge certificate (colons allowed).
+      Required: the Bridge certificate is self-signed, so this pin is how
+      CallCatch knows it is talking to Bridge.
+  smtp_timeout_s:
+    name: SMTP timeout (seconds)
+    description: Per attempt, 5-60.  Transient failures retry with the outbox backoff.
   agentmail_domain_setup:
     name: Set up the CallCatch sending domain
     description: >-
