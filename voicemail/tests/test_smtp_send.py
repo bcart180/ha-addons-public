@@ -317,3 +317,27 @@ async def test_dead_email_raises_one_pii_free_notification(monkeypatch, tmp_path
     d = calls[0][2]
     assert d["notification_id"] == "callcatch_email_failed_cc_abcde"
     assert "CC-ABCDE" in d["message"] and "smtp-auth" in d["message"] and "@" not in d["message"]
+
+
+
+def test_shipped_smtp_defaults_pass_the_supervisor_schema():
+    """Regression: 0.8.12 failed to start on HA because the empty smtp_from and
+    smtp_tls_sha256 defaults did not match their strict match() schema.  The
+    Supervisor merges new option defaults into saved options on update, so every
+    shipped smtp_* default must satisfy its own schema entry."""
+    import re
+    from pathlib import Path
+
+    import yaml
+
+    cfg = yaml.safe_load((Path(__file__).resolve().parent.parent / "config.yaml").read_text())
+    checked = 0
+    for key, default in cfg["options"].items():
+        if not key.startswith("smtp_"):
+            continue
+        rule = str(cfg["schema"][key])
+        m = re.fullmatch(r"match\((.*)\)\??", rule)
+        if m:
+            assert re.search(m.group(1), str(default)), key
+            checked += 1
+    assert checked == 3  # smtp_from, smtp_from_name, smtp_tls_sha256
