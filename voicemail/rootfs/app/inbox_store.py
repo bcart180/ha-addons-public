@@ -1,4 +1,91 @@
-[... earlier output omitted: 88 lines, 2229 characters dropped from the start ...]
+"""CallCatch inbox store.
+
+JSON file under the add-on data directory. Writers take an exclusive lock,
+then replace the file atomically (temp file, fsync, rename). Audio bytes live
+beside the index, under Media or Share, never under /local.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import pathlib
+import re
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Iterator
+from zoneinfo import ZoneInfo
+
+import call_summary
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore
+
+STORE_VERSION = 1
+DISPLAY_TZ = ZoneInfo("America/New_York")
+RECENT_LIMIT = 20
+SNIPPET_MAX = 180
+AUDIO_EXTS = ("wav", "mp3", "m4a", "ogg")
+
+
+def safe_id(value: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9_\-]", "", str(value or ""))[:80]
+
+
+def digits(value: Any) -> str:
+    return re.sub(r"\D", "", str(value or ""))
+
+
+def pretty_phone(value: Any) -> str:
+    raw = str(value or "").strip()
+    d = digits(raw)
+    if len(d) == 11 and d.startswith("1"):
+        d = d[1:]
+    if len(d) == 10:
+        return f"+1 ({d[:3]}) {d[3:6]}-{d[6:]}"
+    return raw
+
+
+def tel_href(value: Any) -> str | None:
+    d = digits(value)
+    if len(d) == 10:
+        d = "1" + d
+    if len(d) < 11:
+        return None
+    return f"tel:+{d}"
+
+
+def legacy_mode(setting: Any, legacy_file_exists: bool) -> bool:
+    """auto follows the legacy file; on/off are explicit."""
+    val = str(setting if setting is not None else "auto").strip().lower()
+    if val in ("on", "true", "yes", "1"):
+        return True
+    if val in ("off", "false", "no", "0"):
+        return False
+    return bool(legacy_file_exists)
+
+
+def decode_audio_b64(value: Any, limit: int) -> bytes:
+    import base64
+
+    if value is None or value == "":
+        return b""
+    if not isinstance(value, str):
+        raise ValueError("bad-audio")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except Exception as exc:
+        raise ValueError("bad-audio") from exc
+    if len(raw) > limit:
+        raise ValueError("audio-too-large")
+    return raw
+
+
+def guess_ext(audio: bytes, hinted: str = "") -> str:
+    hint = hinted.lower().lstrip(".")
     if hint in AUDIO_EXTS:
         return hint
     if audio.startswith(b"RIFF") and b"WAVE" in audio[:16]:
