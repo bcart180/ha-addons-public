@@ -25,8 +25,8 @@ import server  # noqa: E402
 LEGACY = {
     "index.html": ("521205e5b5d2b41152632a10fb8b17de8d2091f9b0f131e49afaa0ce4bf5b80a", 5089),
     "assets.css": ("6bdcfcaa9fb719cec0ae6c24b3b90be308679ef343c666cf3c7d1a09e182467e", 3519),
-    "main.js": ("e8e71d9f88edd1bb6e3a6f76fff27abff5bdc2ac92c0887f277fc7ed02beb0b0", 12891),
-    "main.css": ("c03c50d03169e2d44e4821cd75524b2c03d33bbd76b637e973826b70408e9043", 4811),
+    "main.js": ("6e62b488af96c96d554ac03364a3c56918de106fe3f2967e3dda4e818e9ede08", 19993),
+    "main.css": ("f22b19172dceacfe9c7a0187094904542e37acad6e1d60d63ed0e742b0b23ede", 4736),
     "style.css": ("ff3e440740e4b8a6348b609d88a5dfda7f6b5f7d1e039c774b9cb76ba16412a3", 10960),
 }
 
@@ -86,9 +86,9 @@ def test_legacy_shell_is_the_previous_page():
 
 def test_version_bump_and_schema():
     cfg = _read(ROOT / "config.yaml")
-    assert 'version: "0.3.8"' in cfg
+    assert 'version: "0.4.0"' in cfg
     assert 'version: "0.3.5"' not in cfg
-    assert server.VERSION == "0.3.8"
+    assert server.VERSION == "0.4.0"
     for key in SCHEMA_KEYS:
         assert re.search(r"^  %s:" % re.escape(key), cfg, re.M), key
     schema = cfg.split("schema:", 1)[1]
