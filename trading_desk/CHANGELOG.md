@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 — 2026-12-12
+
+- Main tab redesigned as a brokerage-style overview: hero total with a market status badge, range pills (1D / 1W / 1M / 1Y / ALL) over an inline SVG equity chart, data freshness chips, stat tiles (unrealized gain, buying power, cash, allocation), account rows, positions with stop-health pills, a risk strip (open risk vs cap, largest name vs single-name cap, unprotected count), and top movers.
+- Main tab now builds its DOM with textContent only (no data through innerHTML) and no longer needs uPlot for its chart.
+- Same GET routes (`api/state`, `api/history`). Detail and Schwab tabs, options, schema, feeds, and routes are unchanged. Still read-only.
+
 ## 0.3.8 — 2026-11-26
 
 - Style only. UI-4 tokens v4.3.0: the page stays `#000000`, cards are `#2a2a2a`, and raised surfaces are `#393939`. Text is `#f5f5f5`, muted type is `#c8c8c8`, borders are `#3a3a3a`, and the accent is `#3e6ae1`. Main, Detail, Schwab, and the charts stay.
