@@ -208,7 +208,9 @@ async def test_caller_hangs_up_before_take_message(stack):
     assert "Drew Testperson" in mail["subject"]
 
 
-async def test_hangup_before_any_tool_still_records_from_initialize(stack):
+async def test_hangup_before_any_tool_is_dropped_no_transcript(stack):
+    """Bryson's rule (2026-12-11, CallCatch 0.8.12): a caller ID alone is not a message.
+    A hang-up before any tool call is not stored and sends no email or push."""
     line, cc_app, cc_mod, _ = stack
     await init(line, call_id="conv-silent", caller=CALLER)
     calls, _ = cc_mod.ensure_agent(cc_app)
@@ -216,8 +218,9 @@ async def test_hangup_before_any_tool_still_records_from_initialize(stack):
     for row in done:
         await cc_mod.deliver_final(cc_app, row)
     assert len(done) == 1 and done[0]["hung_up_early"]
-    mail = jobs(cc_mod, cc_app)[f"email:{done[0]['ref']}"]["payload"]
-    assert "0177" in mail["text"] and "555-0177" not in mail["text"]  # masked by default (M1)
+    ref = done[0]["ref"]
+    assert not [k for k in jobs(cc_mod, cc_app) if k.endswith(f":{ref}")]  # no email, no push
+    assert calls.by_ref(ref)["dropped_no_transcript"] is True
 
 
 async def test_finals_limited_per_call(stack):
