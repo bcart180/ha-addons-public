@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1 — 2026-12-12
+
+- The start-up no-speech cleanup also covers phone-agent rows with an empty transcript and no callback trail (the agent took no message).  Rows with a recording are still kept.
+
 ## 0.9.0 — 2026-12-12
 
 - **Triage inbox (Bryson, 2026-12-12: "callcatch just sits there").**  The panel opens on **Needs action** instead of a raw dump of every call.  Every row is in exactly one bucket: Needs action (new, needs a callback, failed), Waiting (callback queued, drafted, approved, in progress, no answer, snoozed), Handled (heard, FYI, done, returned, cancelled, hang-ups), Spam (marked spam or blocked) and Older.  Each chip shows its count.  The empty Needs action view says "All caught up".  The server adds a `triage` field to each row; the stored follow-up state is never changed by this.
