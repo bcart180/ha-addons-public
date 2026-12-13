@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0 — 2026-12-12
+
+- **Triage inbox (Bryson, 2026-12-12: "callcatch just sits there").**  The panel opens on **Needs action** instead of a raw dump of every call.  Every row is in exactly one bucket: Needs action (new, needs a callback, failed), Waiting (callback queued, drafted, approved, in progress, no answer, snoozed), Handled (heard, FYI, done, returned, cancelled, hang-ups), Spam (marked spam or blocked) and Older.  Each chip shows its count.  The empty Needs action view says "All caught up".  The server adds a `triage` field to each row; the stored follow-up state is never changed by this.
+- **Stale callbacks age out of the badge.**  A call still asking for a decision after 14 days moves to **Older**, and it no longer counts toward the needs-callback badge, the sensor's `needs_callback` or the new `needs_action`.  Nothing is deleted; Older is one tap away.
+- **Live health strip** at the top of the list from `/api/diag` (checked at most once a minute): green "Live" when capture, email and push are ready, blue "Needs a look" naming what is off, red when status cannot be read.  Shows the time of the last call.
+- **`sensor.inbound_voicemails` attributes:** `needs_action`, `waiting`, `handled`, `spam`, `older` and `last_call_at` (ISO time, no caller data), so Home Assistant can show a true CallCatch status and watchdogs.
+- **No transcript, no message, now for old rows too.**  On start, stored rows with no transcript, no snippet, no audio and no callback trail (stored before 0.8.12) are removed.  Phone-agent rows and rows with a callback in flight are kept.  The log line carries only the count.
+- Options, schema, email, push and Telnyx behaviour are unchanged.
+
 ## 0.8.13 — 2026-12-12
 
 - Transcripts are easier to read (Bryson, 2026-12-12).  A leading `Summary:` is its own card at the top with a SUMMARY pill.  Each `Caller:` and `Assistant:` turn is its own block with a speaker pill and 14 px between turns: Caller turns are brighter charcoal with a blue left edge and white text, Assistant turns are darker with softer text.  Header lines (Duration) sit above the conversation.  Display only; the stored transcript, the share sheet and emails are unchanged.

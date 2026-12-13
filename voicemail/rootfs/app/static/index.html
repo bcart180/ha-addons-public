@@ -23,12 +23,18 @@
         </button>
       </header>
       <p class="vm-sub" id="list-sub">Loading…</p>
+      <div class="health" id="health" role="status" aria-live="polite">
+        <span class="health-dot" id="health-dot" aria-hidden="true"></span>
+        <span class="health-text" id="health-text">Checking CallCatch…</span>
+        <span class="health-last dim tiny" id="health-last"></span>
+      </div>
       <div class="filters" id="filters" role="tablist" aria-label="Inbox filters">
-        <button type="button" class="filter-chip" data-filter="all" aria-pressed="true">All</button>
-        <button type="button" class="filter-chip" data-filter="needs_callback" aria-pressed="false">Needs callback</button>
-        <button type="button" class="filter-chip" data-filter="urgent" aria-pressed="false">Urgent</button>
-        <button type="button" class="filter-chip" data-filter="spam" aria-pressed="false">Spam</button>
-        <button type="button" class="filter-chip" data-filter="done" aria-pressed="false">Done</button>
+        <button type="button" class="filter-chip" data-filter="action" aria-pressed="true">Needs action <span class="chip-count" data-count="action"></span></button>
+        <button type="button" class="filter-chip" data-filter="waiting" aria-pressed="false">Waiting <span class="chip-count" data-count="waiting"></span></button>
+        <button type="button" class="filter-chip" data-filter="handled" aria-pressed="false">Handled <span class="chip-count" data-count="handled"></span></button>
+        <button type="button" class="filter-chip" data-filter="spam" aria-pressed="false">Spam <span class="chip-count" data-count="spam"></span></button>
+        <button type="button" class="filter-chip" data-filter="older" aria-pressed="false">Older <span class="chip-count" data-count="older"></span></button>
+        <button type="button" class="filter-chip" data-filter="all" aria-pressed="false">All <span class="chip-count" data-count="all"></span></button>
       </div>
       <ul id="vm-list" class="vm-list" role="list"></ul>
       <p id="empty" class="empty hidden">No Recents</p>

@@ -15,7 +15,7 @@ def test_canvas_is_pure_black():
     assert '<meta name="theme-color" content="#000000"' in HTML
     assert "soft-slate.css" not in HTML
     assert not (STATIC / "soft-slate.css").exists()
-    assert 'data-filter="needs_callback"' in HTML
+    assert 'data-filter="action"' in HTML
 
 
 def test_inbox_title_is_callcatch():
