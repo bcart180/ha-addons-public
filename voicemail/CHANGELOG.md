@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.2 — 2026-12-13
+
+- CI fix only: the CallCatch Line suite (run against this CallCatch in-process) now matches two deliberate CallCatch behaviours it had not been updated for.  Caller-less agent tool calls inside the 240-second join window share one call row (0.8.11, one notice per call); a caller-less call after the window is its own row.  A hang-up before any tool call, with a caller ID only, is not stored and sends no email or push (Bryson's no-transcript rule, 0.8.12).  The `CallCatch Line lint + tests` job had been red on main since 0.8.11 (2026-12-02); the 0.9.1 restore did not cause it.
+- No server, option, schema, email, push, Telnyx, triage or sensor change.
+
 ## 0.9.1 — 2026-12-12
 
 - The start-up no-speech cleanup also covers phone-agent rows with an empty transcript and no callback trail (the agent took no message).  Rows with a recording are still kept.

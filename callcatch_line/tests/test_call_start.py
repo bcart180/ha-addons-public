@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import time
 
 from test_line import AUTH, CALLER, call_tool, jobs, rpc
@@ -71,13 +72,23 @@ async def test_unfilled_or_odd_start_falls_back_to_session(stack):
     assert len({row["key"] for row in r}) == len(r)
 
 
-async def test_start_without_caller_is_not_a_key(stack):
+async def test_start_without_caller_joins_the_open_caller_less_call(stack, monkeypatch):
+    """0.8.11: the agent gateway opens a fresh session per tool call and may not know
+    the caller, so caller-less tool calls of one call share one row (one notice per
+    call).  A caller-less call after the join window is a new row."""
     line, cc_app, cc_mod, _ = stack
+    agent_calls = sys.modules["agent_calls"]
+    clock = [time.time()]
+    monkeypatch.setattr(agent_calls, "now_ts", lambda: clock[0])
     h1 = await init_vars(line, caller=None)
     h2 = await init_vars(line, caller=None)
     await call_tool(line, h1, "update_call", {"reason": "a"}, rid=2)
     await call_tool(line, h2, "update_call", {"reason": "b"}, rid=3)
-    assert len(rows(cc_mod, cc_app)) == 2  # session keys, not merged
+    assert len(rows(cc_mod, cc_app)) == 1  # one live caller-less call, joined
+    clock[0] += agent_calls.ORPHAN_JOIN_S + 60
+    h3 = await init_vars(line, caller=None, start="2026-11-17T23:10:00Z")
+    await call_tool(line, h3, "update_call", {"reason": "c"}, rid=4)
+    assert len(rows(cc_mod, cc_app)) == 2  # outside the join window: its own row
 
 
 async def test_call_id_header_still_wins(stack):
