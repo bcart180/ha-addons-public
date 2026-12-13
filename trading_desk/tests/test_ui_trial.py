@@ -23,11 +23,11 @@ import server  # noqa: E402
 # Previous production shell, except app.js and assets.js. Those two are shared
 # with the UI-4 page and carry the 0.3.5 Schwab renderer and Detail scroll fix.
 LEGACY = {
-    "index.html": ("521205e5b5d2b41152632a10fb8b17de8d2091f9b0f131e49afaa0ce4bf5b80a", 5089),
+    "index.html": ("7c1088c7860443d8a138a573aca986f684a2726b0e759f8e42d1254ec114867e", 5089),
     "assets.css": ("6bdcfcaa9fb719cec0ae6c24b3b90be308679ef343c666cf3c7d1a09e182467e", 3519),
     "main.js": ("6e62b488af96c96d554ac03364a3c56918de106fe3f2967e3dda4e818e9ede08", 19993),
     "main.css": ("f22b19172dceacfe9c7a0187094904542e37acad6e1d60d63ed0e742b0b23ede", 4736),
-    "style.css": ("ff3e440740e4b8a6348b609d88a5dfda7f6b5f7d1e039c774b9cb76ba16412a3", 10960),
+    "style.css": ("dd1d05eeb77c9ae20a911bb3fd75e1d1c112624ffc523229e16096951d7bd980", 10963),
 }
 
 SCHEMA_KEYS = [
@@ -86,9 +86,9 @@ def test_legacy_shell_is_the_previous_page():
 
 def test_version_bump_and_schema():
     cfg = _read(ROOT / "config.yaml")
-    assert 'version: "0.4.0"' in cfg
+    assert 'version: "0.4.1"' in cfg
     assert 'version: "0.3.5"' not in cfg
-    assert server.VERSION == "0.4.0"
+    assert server.VERSION == "0.4.1"
     for key in SCHEMA_KEYS:
         assert re.search(r"^  %s:" % re.escape(key), cfg, re.M), key
     schema = cfg.split("schema:", 1)[1]
@@ -125,6 +125,25 @@ def test_trial_routes_are_get_only():
     assert len(server.build_app().middlewares) == 1
 
 
+def test_root_serves_the_brokerage_main_tab():
+    """GET / must serve the page that loads the brokerage Main tab (0.4.1 fix for 0.4.0)."""
+    assert server.index.__doc__ and "UI-4 production document" in server.index.__doc__
+    resp = asyncio.run(server.index(None))
+    assert resp._path == TRIAL / "index.html"
+    html = _read(TRIAL / "index.html")
+    main = _read(TRIAL / "main.js")
+    css = _read(TRIAL / "trial.css")
+    assert 'src="static/ui-trial/main.js"' in html and 'href="static/ui-trial/trial.css"' in html
+    for needle in ('var PILLS = [["1D", "1D"], ["1W", "1W"], ["1M", "1M"], ["1A", "1Y"], ["5A", "ALL"]]',
+                   "bk-hero", "bk-pill", "bk-chart", "Total portfolio", "createElementNS", "api/history?range="):
+        assert needle in main, needle
+    for needle in (".bk-hero", ".bk-pill", ".bk-chart", ".bk-stats", ".bk-row", "tabular-nums"):
+        assert needle in css, needle
+    assert "Gain or loss on what you hold now" not in main
+    assert "mv-ranges" not in main
+    assert 'static/main.js' not in html
+
+
 def test_trial_keeps_controls_and_reads():
     html = _read(TRIAL / "index.html")
     main = _read(TRIAL / "main.js")
@@ -133,9 +152,9 @@ def test_trial_keeps_controls_and_reads():
     for tab in ("main", "desk", "assets"):
         assert 'data-tab="%s"' % tab in html
     assert ">Main</button>" in html and ">Detail</button>" in html and ">Schwab</button>" in html
-    for key, label in (("1D", "Day"), ("1W", "Week"), ("1M", "Month"), ("1A", "Year"), ("5A", "5Y")):
+    for key, label in (("1D", "Day"), ("1W", "Week"), ("1M", "Month"), ("1A", "Year"), ("5A", "All")):
         assert '"%s": "%s"' % (key, label) in main
-        assert 'data-r="' in main
+        assert 'setAttribute("data-r"' in main
     assert "disabled" in main and " na" in main and "limited" in main
     assert 'addEventListener("click"' in app and 'tr[data-s]' in app
     assert "api/state" in main and "1000" in main and "document.hidden" in main
@@ -153,7 +172,7 @@ def test_trial_keeps_controls_and_reads():
     assert "READ-ONLY" in html
     assert "tap a position" in html
     for needle in (
-        "Everything you own", "gained or lost", "Your stocks and Bitcoin",
+        "Total portfolio", "Accounts", "Top movers", "Positions",
         "Trezor Bitcoin", "basis n/a", "Total assets", "Whole portfolio", "Risk vs caps",
         "Day equity", "Long-term holdings (Schwab)", "VIEW-ONLY", "Desk bots",
         "Today's fills", "Rotation proposals", "Open orders", "Thresholds",
