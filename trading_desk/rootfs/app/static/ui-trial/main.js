@@ -163,6 +163,35 @@
   function kids(p) { for (var i = 1; i < arguments.length; i++) if (arguments[i]) p.appendChild(arguments[i]); return p; }
   function toneEl(tag, cls, v, text) { return el(tag, cls + " " + tone(v), text); }
   function wkday(sec) { return new Date(sec * 1000).toLocaleDateString("en-US", { weekday: "short", timeZone: "America/New_York" }); }
+  /* 0.4.2: /api/state carries ISO strings (schwab.as_of, desk.updated); older
+     payloads carry *_ms numbers. Accept either, plus epoch seconds. */
+  function toMs(v) {
+    if (v == null || v === "" || typeof v === "boolean") return null;
+    if (typeof v === "number" || (typeof v === "string" && /^\s*\d+(\.\d+)?\s*$/.test(v))) {
+      var n = Number(v);
+      if (!isFinite(n) || n <= 0) return null;
+      return n < 1e11 ? n * 1000 : n;
+    }
+    if (typeof v === "string") { var p = Date.parse(v.trim()); return isFinite(p) ? p : null; }
+    return null;
+  }
+  function firstMs() {
+    for (var i = 0; i < arguments.length; i++) { var m = toMs(arguments[i]); if (m) return m; }
+    return null;
+  }
+  /* 0.4.2: the header env badge was only written by app.js renderAccount(), which
+     runs when the Detail tab is visible, so Main showed "…" on load. */
+  function headerBadge() {
+    if (!S) return;
+    var env = document.getElementById("env");
+    if (env) {
+      var txt = String(S.env || "").toUpperCase(), cls = "badge " + (S.env === "live" ? "live" : "paper");
+      if (txt && env.textContent !== txt) env.textContent = txt;
+      if (txt && env.className !== cls) env.className = cls;
+    }
+    var mk = document.getElementById("mock");
+    if (mk) mk.classList.toggle("hidden", !S.mock);
+  }
   function ago(ms) {
     if (!ms) return null; var m = Math.round((Date.now() - ms) / 60000);
     return m < 1 ? "just now" : m < 60 ? m + "m ago" : m < 1440 ? Math.round(m / 60) + "h ago" : Math.round(m / 1440) + "d ago";
@@ -187,9 +216,9 @@
     }
     kids(row,
       chip("Desk", S.ts_ms, 5),
-      chip("Schwab", sw.as_of_ms || sw.ts_ms || null, 60 * 24 * 3),
+      chip("Schwab", firstMs(sw.as_of_ms, sw.as_of, sw.ts_ms, (S.totals || {}).schwab_as_of), 60 * 24 * 3),
       chip("Bitcoin", c.price_as_of_ms, 30),
-      chip("Bots feed", d.updated_ms || d.ts_ms || (d.feed && d.feed.ts_ms) || null, 60 * 24 * 3));
+      chip("Bots feed", firstMs(d.updated_ms, d.updated, d.ts_ms, d.feed && typeof d.feed === "object" ? d.feed.ts_ms : null), 60 * 24 * 3));
     return row;
   }
 
@@ -374,6 +403,7 @@
 
   var lastMainHtml = "";
   function render() {
+    headerBadge();
     if (!S) { clear(mv); mv.appendChild(el("div", "bk-card bk-empty", "Loading…")); return; }
     var p = parts(), rows = holdings(), c = S.crypto || {};
     var wrap = el("div", "bk"), left = el("div", "bk-main"), right = el("div", "bk-side");
@@ -406,6 +436,7 @@
   }
   window.TDRenderMain = function (force) {
     if (window.TDShared) S = window.TDShared;
+    headerBadge();
     if (!S || !mainVisible()) return;
     if (document.hidden && !force) return;
     if (force) {

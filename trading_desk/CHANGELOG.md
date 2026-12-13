@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2 — 2026-12-12
+
+- Fix: Main tab freshness chips for Schwab and Bots feed showed "no timestamp" with a stale dot, because they only read `as_of_ms` / `updated_ms` while `/api/state` sends ISO strings (`schwab.as_of`, `desk.updated`). Chips now read numeric ms, epoch seconds, or ISO date strings.
+- Fix: the header badge next to "Trading Desk" showed "…" on load of / until the Detail tab was opened. The Main tab now writes the env (and mock) badge as soon as state arrives.
+- Options, keys, schema, feeds, and routes are unchanged. Still GET and EventSource only. /legacy stays byte-identical.
+
 ## 0.4.1 — 2026-12-12
 
 - Fix: 0.4.0's brokerage Main tab was only wired into the legacy page (/legacy). The live page at / (static/ui-trial) still showed the old Main tab. The brokerage Main tab (hero total with market badge, 1D / 1W / 1M / 1Y / ALL pills over an inline SVG equity chart, freshness chips, stat tiles, accounts, positions with stop-health pills, risk strip, top movers) now renders at /, on the ui-trial shell and its live-update loop.
