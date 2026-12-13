@@ -86,9 +86,9 @@ def test_legacy_shell_is_the_previous_page():
 
 def test_version_bump_and_schema():
     cfg = _read(ROOT / "config.yaml")
-    assert 'version: "0.4.1"' in cfg
+    assert 'version: "0.4.2"' in cfg
     assert 'version: "0.3.5"' not in cfg
-    assert server.VERSION == "0.4.1"
+    assert server.VERSION == "0.4.2"
     for key in SCHEMA_KEYS:
         assert re.search(r"^  %s:" % re.escape(key), cfg, re.M), key
     schema = cfg.split("schema:", 1)[1]
