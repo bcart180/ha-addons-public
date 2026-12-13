@@ -47,7 +47,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.8.13"
+VERSION = "0.9.0"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -450,6 +450,7 @@ def normalize_item(raw: dict) -> dict:
         "trust_verdict": raw.get("trust_verdict") or "",
         "summary": summary,
         "followup_state": follow_state,
+        "triage": inbox_store.triage_bucket(raw),
         "followup_due": str(raw.get("followup_due") or "") if follow_state == "snoozed" else "",
         "alert_silent": call_summary.alert_silent(raw),
         "known_contact": call_summary.known_contact(raw),
@@ -2630,7 +2631,15 @@ async def on_startup(app: web.Application) -> None:
     box = _box(app)
     box["session"] = ClientSession(timeout=ClientTimeout(total=30))
     IN_HA = _in_ha()
-    ensure_runtime(app)
+    store = ensure_runtime(app)
+    if store is not None and not legacy_enabled():
+        try:
+            purged = store.purge_no_speech()
+        except Exception as exc:  # never block startup on a cleanup pass
+            log.warning("no-speech purge failed: %s", type(exc).__name__)
+            purged = 0
+        if purged:
+            log.info("removed %d stored row(s) with no caller speech (rule 2026-12-11)", purged)
     clear_pending_gdit_if_disabled(app)
     if SENDER_DOMAIN_SETUP:
         box["sender_domain_task"] = asyncio.create_task(sender_domain_loop(app))

@@ -343,7 +343,7 @@ def test_ui_draft_does_not_fetch_and_filters_exist():
     draft_fn = js[start:end]
     assert "fetch" not in draft_fn and "api(" not in draft_fn
     assert "Queue only" in html
-    for label in ("Needs callback", "Urgent", "Spam", "Done"):
+    for label in ("Needs action", "Waiting", "Handled", "Spam", "Older"):
         assert label in html
     assert "followup-badge" in html
     assert "@media (max-width: 400px)" in css
@@ -409,7 +409,7 @@ async def test_followup_http_and_callback_list_are_admin_reads(mod):
         listed = await client.get("/api/callback_requests", headers=USER)
         payload = await listed.json()
         assert listed.status == 200
-        assert payload["ok"] is True and payload["v"] == "0.8.13"
+        assert payload["ok"] is True and payload["v"] == "0.9.0"
         assert payload["count"] == 1
         assert [row["voicemail_id"] for row in payload["callbacks"]] == [vid]
         assert set(payload["callbacks"][0]) == QUEUE_KEYS

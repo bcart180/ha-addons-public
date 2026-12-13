@@ -385,9 +385,68 @@ def effective_followup(item: dict, now: datetime | None = None) -> str:
     return "snoozed"
 
 
+# 0.9.0 triage: one bucket per row so the panel and HA can say what needs Bryson.
+STALE_DAYS = 14
+TRIAGE_BUCKETS = ("action", "waiting", "handled", "spam", "older")
+_WAITING = set(FOLLOWUP_QUEUE) | {"snoozed"}
+_HANDLED = {"seen", "fyi", "done", "returned", "cancelled"}
+
+
+def item_age_days(item: dict, now: datetime | None = None) -> float | None:
+    """Age of the call in days from its stored ISO date, or None when unknown."""
+    when = _parse_iso(item.get("date"))
+    if when is None:
+        return None
+    clock = now or datetime.now(timezone.utc)
+    return max(0.0, (clock - when).total_seconds() / 86400.0)
+
+
+def is_stale(item: dict, now: datetime | None = None) -> bool:
+    age = item_age_days(item, now)
+    return age is not None and age > STALE_DAYS
+
+
+def triage_bucket(item: dict, now: datetime | None = None) -> str:
+    """action | waiting | handled | spam | older. Display only; stored state is untouched."""
+    state = effective_followup(item, now)
+    if state == "spam" or str(item.get("trust_verdict") or "") == "blocked":
+        return "spam"
+    if state in _WAITING:
+        return "waiting"
+    if state in _HANDLED:
+        return "handled"
+    if call_summary.alert_silent(item):
+        return "handled"
+    # new, needs_callback, failed and anything unknown ask for a decision.
+    if is_stale(item, now):
+        return "older"
+    return "action"
+
+
+def no_caller_speech_row(item: dict) -> bool:
+    """A stored row with no transcript, no snippet, no audio and no callback trail.
+
+    Bryson 2026-12-11: no transcript, no message. 0.8.12 stops new ones; this finds
+    rows stored before that rule so startup can remove them.
+    """
+    if not isinstance(item, dict):
+        return False
+    if str(item.get("source") or "") == "phone_agent":
+        return False
+    if str(item.get("transcript") or "").strip() or str(item.get("snippet") or "").strip():
+        return False
+    if item.get("has_audio") or item.get("audio_name"):
+        return False
+    if str(item.get("callback_status") or "") or str(item.get("followup_state") or "") in _WAITING:
+        return False
+    return True
+
+
 def actionable_needs_callback(item: dict, now: datetime | None = None) -> bool:
     """Badge count: needs_callback, excluding hangup and spam."""
     if call_summary.alert_silent(item):
+        return False
+    if is_stale(item, now):
         return False
     return effective_followup(item, now) == "needs_callback"
 
@@ -542,6 +601,15 @@ def sensor_state(items: list[dict]) -> dict:
         )
     unheard = sum(1 for item in items if not item.get("heard"))
     needs = sum(1 for item in items if actionable_needs_callback(item))
+    clock = datetime.now(timezone.utc)
+    buckets = {name: 0 for name in TRIAGE_BUCKETS}
+    for item in items:
+        buckets[triage_bucket(item, clock)] += 1
+    last_call = ""
+    for item in items:
+        when = _parse_iso(item.get("date"))
+        if when is not None and (not last_call or when.isoformat() > last_call):
+            last_call = when.isoformat()
     return {
         "state": str(len(items)),
         "attributes": {
@@ -551,6 +619,12 @@ def sensor_state(items: list[dict]) -> dict:
             "recent_items": recent,
             "unheard": unheard,
             "needs_callback": needs,
+            "needs_action": buckets["action"],
+            "waiting": buckets["waiting"],
+            "handled": buckets["handled"],
+            "spam": buckets["spam"],
+            "older": buckets["older"],
+            "last_call_at": last_call,
             "total": len(items),
             "source": "callcatch",
             # Policy only. The live clock is computed when a queue is read
@@ -754,6 +828,17 @@ class VoicemailStore:
             self._unlink_audio(item)
             self._write(data)
             return copy.deepcopy(item)
+
+    def purge_no_speech(self) -> int:
+        """Remove stored rows with no caller speech (pre-0.8.12). Returns the count."""
+        with exclusive_lock(self.lock_path):
+            data = self._read()
+            doomed = [k for k, v in data["items"].items() if no_caller_speech_row(v)]
+            for key in doomed:
+                self._unlink_audio(data["items"].pop(key))
+            if doomed:
+                self._write(data)
+            return len(doomed)
 
     def clear_all(self) -> list[dict]:
         with exclusive_lock(self.lock_path):

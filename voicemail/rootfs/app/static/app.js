@@ -13,7 +13,8 @@
   let current = null;
   let mediaPlayer = "";
   let editMode = false;
-  let listFilter = "all";
+  let listFilter = "action";
+  let lastDiagAt = 0;
   let selected = new Set();
   let pollTimer = null;
   let toastTimer = null;
@@ -446,24 +447,84 @@
     return v.followup_state === "needs_callback" && !v.alert_silent;
   }
 
-  function passesFilter(v) {
+  // 0.9.0 triage buckets come from the server (v.triage). Older payloads fall back here.
+  const TRIAGE_WAITING = ["queued", "draft_ready", "approved", "in_progress", "no_answer", "snoozed"];
+  const TRIAGE_HANDLED = ["seen", "fyi", "done", "returned", "cancelled"];
+  function triageOf(v) {
+    if (v.triage) return v.triage;
     const st = v.followup_state || "";
-    if (listFilter === "needs_callback") {
-      return st === "needs_callback" || st === "queued" || st === "draft_ready" || st === "approved" || st === "in_progress" || st === "no_answer";
+    if (st === "spam" || v.trust_verdict === "blocked") return "spam";
+    if (TRIAGE_WAITING.includes(st)) return "waiting";
+    if (TRIAGE_HANDLED.includes(st) || v.alert_silent) return "handled";
+    return "action";
+  }
+
+  function passesFilter(v) {
+    if (listFilter === "all") return true;
+    return triageOf(v) === listFilter;
+  }
+
+  const EMPTY_TEXT = {
+    action: "All caught up. Nothing needs you.",
+    waiting: "No callbacks in flight",
+    handled: "Nothing handled yet",
+    spam: "No spam",
+    older: "No older calls waiting",
+    all: "No Recents",
+  };
+
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+
+  function renderCounts() {
+    const counts = { action: 0, waiting: 0, handled: 0, spam: 0, older: 0, all: items.length };
+    items.forEach((v) => { const t = triageOf(v); if (t in counts) counts[t] += 1; });
+    document.querySelectorAll("#filters .chip-count").forEach((n) => {
+      const c = counts[n.dataset.count] || 0;
+      n.textContent = c ? String(c) : "";
+      n.classList.toggle("hidden", !c);
+    });
+    return counts;
+  }
+
+  function setHealth(state, text) {
+    $("health").dataset.state = state;
+    $("health-text").textContent = text;
+  }
+
+  async function loadHealth(force) {
+    const now = Date.now();
+    if (!force && now - lastDiagAt < 60000) return;
+    lastDiagAt = now;
+    try {
+      const d = await api("api/diag");
+      const ag = (d && d.agent) || {};
+      const problems = [];
+      if (ag.configured && ag.capture_on === false) problems.push("call capture off");
+      if (ag.configured && ag.mail_ready === false) problems.push("email not ready");
+      if (ag.configured && ag.push_ready === false) problems.push("push not ready");
+      if (d && d.queue_depth > 5) problems.push(d.queue_depth + " jobs queued");
+      if (!d || !d.ok) setHealth("bad", "CallCatch reports a problem");
+      else if (problems.length) setHealth("warn", "Needs a look: " + problems.join(", "));
+      else setHealth("ok", "Live · answering, transcribing and alerting");
+    } catch (e) {
+      setHealth("bad", "Status unavailable: " + e.message);
     }
-    if (listFilter === "urgent") return !!(v.summary && v.summary.urgency === "urgent") && st !== "spam";
-    if (listFilter === "spam") return st === "spam" || v.trust_verdict === "blocked";
-    if (listFilter === "done") return st === "done" || st === "returned" || st === "cancelled" || st === "fyi";
-    return true;
+  }
+
+  function renderLastCall() {
+    const first = items[0];
+    $("health-last").textContent = first && first.timestamp_display ? "Last call " + first.timestamp_display : "";
   }
 
   function renderList() {
     listEl.innerHTML = "";
-    const needs = items.filter(needsBadge).length;
+    const counts = renderCounts();
+    renderLastCall();
+    const needs = counts.action;
     const badge = $("followup-badge");
     badge.textContent = needs ? String(needs) : "";
     badge.classList.toggle("hidden", !needs);
-    badge.setAttribute("aria-label", `${needs} need callback`);
+    badge.setAttribute("aria-label", plural(needs, "needs action", "need action"));
     if (!items.length) {
       emptyEl.classList.remove("hidden");
       emptyEl.textContent = "No Recents";
@@ -473,12 +534,14 @@
     const visible = items.map((v, idx) => ({ v, idx })).filter((row) => passesFilter(row.v));
     if (!visible.length) {
       emptyEl.classList.remove("hidden");
-      emptyEl.textContent = "Nothing in this filter";
-      subEl.textContent = `${items.length} message${items.length === 1 ? "" : "s"}`;
+      emptyEl.textContent = EMPTY_TEXT[listFilter] || "Nothing in this filter";
+      subEl.textContent = plural(items.length, "message", "messages") + " · " + plural(counts.action, "needs you", "need you");
       return;
     }
     emptyEl.classList.add("hidden");
-    subEl.textContent = `${visible.length} shown`;
+    subEl.textContent = listFilter === "action"
+      ? plural(visible.length, "needs you", "need you") + " · " + items.length + " total"
+      : visible.length + " shown · " + plural(counts.action, "needs you", "need you");
 
     visible.forEach(({ v, idx }) => {
       const li = document.createElement("li");
@@ -641,6 +704,7 @@
 
   async function refresh() {
     try {
+      loadHealth(false);
       const data = await api("api/voicemails");
       items = data.voicemails || [];
       mediaPlayer = data.media_player || "";
