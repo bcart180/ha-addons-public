@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1 — 2026-12-12
+
+- Fix: 0.4.0's brokerage Main tab was only wired into the legacy page (/legacy). The live page at / (static/ui-trial) still showed the old Main tab. The brokerage Main tab (hero total with market badge, 1D / 1W / 1M / 1Y / ALL pills over an inline SVG equity chart, freshness chips, stat tiles, accounts, positions with stop-health pills, risk strip, top movers) now renders at /, on the ui-trial shell and its live-update loop.
+- The gain/loss bubble chart stays, below Positions. Detail and Schwab tabs, routes (/, /legacy, /ui-trial), options, schema, and feeds are unchanged. Still GET and EventSource only.
+
 ## 0.4.0 — 2026-12-12
 
 - Main tab redesigned as a brokerage-style overview: hero total with a market status badge, range pills (1D / 1W / 1M / 1Y / ALL) over an inline SVG equity chart, data freshness chips, stat tiles (unrealized gain, buying power, cash, allocation), account rows, positions with stop-health pills, a risk strip (open risk vs cap, largest name vs single-name cap, unprotected count), and top movers.

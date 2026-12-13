@@ -1,17 +1,16 @@
-/* UI-4 trial copy of the Main tab and tab switcher. GET only.
-   Behavior matches static/main.js. Colors and the hash URL are the trial differences:
-   allocation swatches are CSS classes (Schwab / Alpaca / Bitcoin), the Alpaca
-   line is Tesla blue, and the hash stays on /ui-trial when a <base> is set. */
+/* Live UI-4 Main tab (0.4.1): brokerage layout served at GET /. GET only.
+   Same data and tab switcher as before; the hero, range pills and SVG chart replace
+   the old stacked cards. Colors come from the trial.css tokens. */
 (function () {
   var mv = document.getElementById("mainview"), desk = document.getElementById("deskview"),
       av = document.getElementById("assetsview"), tabs = document.querySelectorAll("#tabs button");
-  var S = null, RANGE = "1D", chart = null, seriesCache = {};
+  var S = null, RANGE = "1D", seriesCache = {};
   var bbMode = "gain", bbInfo = false, bbTip = "", bbUsedWidth = 0, bbFrame = 0;
   try {
     var bbSaved = sessionStorage.getItem("td-bubble-mode");
     if (bbSaved === "day" || bbSaved === "gain") bbMode = bbSaved;
   } catch (err) { /* session storage can be blocked */ }
-  var LABEL = { "1D": "Day", "1W": "Week", "1M": "Month", "1A": "Year", "5A": "5Y" };
+  var LABEL = { "1D": "Day", "1W": "Week", "1M": "Month", "1A": "Year", "5A": "All" };
   var SPAN_DAYS = { "1W": 7, "1M": 30, "1A": 365, "5A": 1826 };
   function esc(t) { return String(t == null ? "" : t).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
   function ok(v) { return v != null && !isNaN(v); }
@@ -156,110 +155,246 @@
     return n ? { pl: pl, pct: cost ? pl / cost * 100 : null, ex: ex } : { na: true, ex: ex };
   }
 
-  var lastStamp = "", lastMainHtml = "";
-  function render() {
-    if (!S) { mv.innerHTML = '<div class="mv-card mv-empty">Loading…</div>'; return; }
-    var p = parts(), g = gain(RANGE), c = S.crypto || {}, h = "", rows = holdings(), u = unrealized(rows);
-    var stamp = RANGE + "|" + rows.map(function (r) { return r.sym; }).join(",") + "|" + (g.na ? "na" : "y");
-    h += '<div class="mv-card"><h2>Gain or loss on what you hold now (not yet sold)</h2>' +
-      (u.na ? '<div class="mv-gain flat" data-k="held">Not available</div>' :
-        '<div class="mv-gain ' + tone(u.pl) + '" data-k="held">' + word(u.pl) + " " + smoney(u.pl).replace(/^[+−]/, "") + " <small>" + spct(u.pct) + "</small></div>") +
-      '<div class="mv-asof" data-k="heldnote">Schwab + Alpaca, current value vs. what you paid.' +
-      (u.ex.length ? " Left out because the purchase price isn't known (basis n/a): " + esc(u.ex.join(", ")) + "." : "") + "</div></div>";
-    h += '<div class="mv-card"><h2>Everything you own</h2><div class="mv-total" data-k="total">' + money(p.total) + "</div>" +
-      '<div class="mv-asof" data-k="asof">Schwab + Alpaca + Bitcoin on your Trezor · updated ' + esc(etStamp(S.ts_ms)) + "</div>";
-    var tot = p.total || 1, seg = [["Schwab", p.schwab, "schwab"], ["Alpaca", p.alpaca, "alpaca"], ["Bitcoin", p.btc, "bitcoin"]];
-    h += '<div class="mv-bar" role="img" aria-label="Allocation: Schwab, Alpaca, and Bitcoin">' + seg.map(function (s) { return ok(s[1]) ? '<i class="seg ' + s[2] + '" data-k="seg-' + s[2] + '" style="width:' + (s[1] / tot * 100).toFixed(2) + '%"></i>' : ""; }).join("") + "</div>";
-    h += '<div class="mv-split">' + seg.map(function (s) {
-      return '<div><span><i class="sw ' + s[2] + '" aria-hidden="true"></i>' + s[0] + '</span><b data-k="part-' + s[2] + '">' + money(s[1]) + "</b></div>"; }).join("") + "</div>";
-    if (!ok(c.value)) h += '<div class="mv-note">Bitcoin isn\'t counted yet: ' + esc(c.qty_error || c.price_error || "waiting for the BTC price") + ".</div>";
-    h += "</div>";
+  /* ---- 0.4.1 brokerage Main tab on the live UI-4 page. Data never goes through innerHTML
+     except the existing bubble card, which TDBubbles escapes itself. ---- */
+  var PILLS = [["1D", "1D"], ["1W", "1W"], ["1M", "1M"], ["1A", "1Y"], ["5A", "ALL"]];
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+  function kids(p) { for (var i = 1; i < arguments.length; i++) if (arguments[i]) p.appendChild(arguments[i]); return p; }
+  function toneEl(tag, cls, v, text) { return el(tag, cls + " " + tone(v), text); }
+  function wkday(sec) { return new Date(sec * 1000).toLocaleDateString("en-US", { weekday: "short", timeZone: "America/New_York" }); }
+  function ago(ms) {
+    if (!ms) return null; var m = Math.round((Date.now() - ms) / 60000);
+    return m < 1 ? "just now" : m < 60 ? m + "m ago" : m < 1440 ? Math.round(m / 60) + "h ago" : Math.round(m / 1440) + "d ago";
+  }
+  function stale(ms, maxMin) { return !ms || (Date.now() - ms) > maxMin * 60000; }
 
-    h += '<div class="mv-card"><h2>How much you\'ve gained or lost</h2><div class="mv-ranges" role="group" aria-label="Gain or loss range">' +
-      Object.keys(LABEL).map(function (k) { var gk = gain(k);
-        return '<button type="button" data-k="rng-' + k + '" data-r="' + k + '" class="' + (k === RANGE ? "on" : "") + (gk.limited ? " limited" : "") + (gk.disabled ? " na" : "") + '" aria-pressed="' + (k === RANGE ? "true" : "false") + '"' + (gk.disabled ? ' disabled aria-disabled="true" title="' + esc(gk.na) + '"' : "") + ">" + LABEL[k] + "</button>"; }).join("") + "</div>";
-    if (g.na) h += '<div class="mv-gain flat" data-k="gain">Not available</div><div class="mv-note" data-k="gnote">' + esc(g.na) + "</div>";
-    else h += '<div class="mv-gain ' + tone(g.pl) + '" data-k="gain">' + word(g.pl) + " " + smoney(g.pl).replace(/^[+−]/, "") + " <small>" + spct(g.pct) + "</small></div>" +
-      '<div class="mv-note" data-k="gnote">' + esc(g.note) + "</div>";
-    h += '<h2 style="margin-top:16px">' + (RANGE === "1D" ? "Alpaca account today" : "Alpaca account value, " + LABEL[RANGE].toLowerCase()) + '</h2><div id="mvchart" class="mv-chart"></div><div class="mv-key"><i class="sw alpaca" aria-hidden="true"></i> Blue line: Alpaca equity</div></div>';
+  function marketBadge() {
+    var m = (S.schwab || {}).market || {}, r1 = (S.ranges || {})["1D"] || {};
+    if (m.is_open) return el("span", "bk-mkt open", "Market open");
+    var t = "Market closed";
+    if (r1.covers_from) t += " · " + wkday(r1.covers_from) + " close";
+    return el("span", "bk-mkt", t);
+  }
 
-    h += bubbleCard();
-    h += '<div class="mv-card"><h2>Your stocks and Bitcoin</h2>';
-    if (!rows.length) h += '<div class="mv-empty">No holdings reported yet.</div>';
-    else h += "<table><thead><tr><th>Name</th><th>Price</th><th>Today</th><th class=\"hide-sm\">Shares</th><th>Value</th><th>Gain/loss</th></tr></thead><tbody>" +
-      rows.map(function (r) { return "<tr><td><b>" + esc(r.sym) + '</b><span class="nm">' + esc(r.name || "") + "</span></td><td data-k=\"px-" + esc(r.sym) + "\">" + money(r.px) +
-        '</td><td data-k="day-' + esc(r.sym) + '" class="' + tone(r.dpc) + '">' + (ok(r.dpc) ? spct(r.dpc) : "—") + '</td><td class="hide-sm">' +
-        (ok(r.qty) ? Number(r.qty).toLocaleString("en-US", { maximumFractionDigits: r.btc ? 5 : 3 }) : "—") + '</td><td data-k="val-' + esc(r.sym) + '">' + money(r.val, 0) + '</td><td data-k="un-' + esc(r.sym) + '" class="' + (ok(r.unrl) ? tone(r.unrl) : "flat") + '">' +
-        (ok(r.unrl) ? smoney(r.unrl).replace(/\.\d\d$/, "") + '<span class="nm">' + spct(r.unrlPct) + "</span>" : '<span class="nm" style="display:inline">basis n/a</span>') + "</td></tr>"; }).join("") + "</tbody></table>";
-    var priceNote = (S.schwab && S.schwab.ok)
-      ? "Stock prices: Alpaca live trades. Funds without an Alpaca quote use their snapshot price. "
-      : "Stock prices: Alpaca live quotes (IEX). Funds without a live quote use the morning Schwab snapshot. ";
-    h += '<div class="mv-asof" data-k="src" style="margin-top:10px">' + priceNote + "Bitcoin: " +
-      esc(c.price_source || "—") + (c.price_as_of_ms ? " at " + esc(etStamp(c.price_as_of_ms)) : "") + ". Change the Trezor amount in Home Assistant: <b>Trezor Bitcoin</b> helper.</div></div>";
-    if (h === lastMainHtml) { drawChart(false); return; }
-    if (stamp === lastStamp && mv.querySelector("#mvchart") && patchMain(h)) {
-      lastMainHtml = h;
-      syncBubbleChrome();
-      drawChart(false);
-      scheduleBubbleFit();
-      return;
+  function freshness() {
+    var row = el("div", "bk-fresh"), c = S.crypto || {}, d = S.desk || {}, sw = S.schwab || {};
+    function chip(label, ms, maxMin) {
+      var a = ago(ms), bad = stale(ms, maxMin);
+      var ch = el("span", "bk-fchip" + (bad ? " stale" : ""));
+      kids(ch, el("i", "dot"), el("b", null, label), el("span", null, a ? a : "no timestamp"));
+      return ch;
     }
-    lastStamp = stamp;
-    lastMainHtml = h;
-    if (chart) { try { chart.destroy(); } catch (x) { /* ignore */ } chart = null; }
-    var apply = function () { mv.innerHTML = h; };
+    kids(row,
+      chip("Desk", S.ts_ms, 5),
+      chip("Schwab", sw.as_of_ms || sw.ts_ms || null, 60 * 24 * 3),
+      chip("Bitcoin", c.price_as_of_ms, 30),
+      chip("Bots feed", d.updated_ms || d.ts_ms || (d.feed && d.feed.ts_ms) || null, 60 * 24 * 3));
+    return row;
+  }
+
+  function hero(p) {
+    var g = gain(RANGE), card = el("section", "bk-hero");
+    var top = el("div", "bk-hero-top");
+    kids(top, el("div", "bk-label", "Total portfolio"), marketBadge());
+    kids(card, top, el("div", "bk-total", money(p.total)));
+    card.lastChild.setAttribute("data-k", "total");
+    if (g.na) card.appendChild(el("div", "bk-chg flat", g.na));
+    else {
+      var chg = el("div", "bk-chg " + tone(g.pl));
+      kids(chg, el("span", null, (g.pl > 0 ? "▲ " : g.pl < 0 ? "▼ " : "") + smoney(g.pl).replace(/^[+−]/, "")),
+        el("span", null, " (" + spct(g.pct) + ")"), el("span", "bk-chg-lbl", " " + (RANGE === "1D" ? "Today" : "Past " + LABEL[RANGE].toLowerCase())));
+      card.appendChild(chg);
+    }
+    var pills = el("div", "bk-pills");
+    pills.setAttribute("role", "group"); pills.setAttribute("aria-label", "Gain or loss range");
+    PILLS.forEach(function (k) {
+      var gk = gain(k[0]), b = el("button", "bk-pill" + (RANGE === k[0] ? " on" : "") + (gk.limited ? " limited" : ""), k[1]);
+      b.type = "button"; b.setAttribute("data-r", k[0]); b.setAttribute("aria-pressed", RANGE === k[0] ? "true" : "false");
+      if (gk.disabled) { b.disabled = true; b.title = gk.na; }
+      b.onclick = function () { RANGE = k[0]; render(); };
+      pills.appendChild(b);
+    });
+    var ch = el("div", "bk-chart"); ch.id = "mvchart";
+    kids(card, ch, pills);
+    if (!g.na && g.note) card.appendChild(el("div", "bk-note", g.note));
+    return card;
+  }
+
+  function stats(p, rows) {
+    var u = unrealized(rows), s = el("div", "bk-stats"), seg = [["Schwab", p.schwab, "var(--schwab)"], ["Alpaca", p.alpaca, "var(--alpaca)"], ["Bitcoin", p.btc, "var(--bitcoin)"]];
+    function tile(lbl, val, sub, v) {
+      var t = el("div", "bk-stat"); kids(t, el("div", "bk-label", lbl), v === undefined ? el("div", "bk-sv", val) : toneEl("div", "bk-sv", v, val));
+      if (sub) t.appendChild(el("div", "bk-sub", sub)); return t;
+    }
+    kids(s, tile("Unrealized gain", u.na ? "—" : smoney(u.pl), u.na ? "No cost basis yet" : spct(u.pct) + (u.ex.length ? " · basis n/a: " + u.ex.join(", ") : ""), u.na ? null : u.pl),
+      tile("Buying power", money((S.account || {}).buying_power), "Alpaca"),
+      tile("Cash", money((S.account || {}).cash), "Alpaca"));
+    var tot = seg.reduce(function (a, x) { return a + (ok(x[1]) ? x[1] : 0); }, 0) || 1;
+    var al = el("div", "bk-stat bk-alloc"), bar = el("div", "bk-bar"), leg = el("div", "bk-leg");
+    bar.setAttribute("role", "img"); bar.setAttribute("aria-label", "Allocation: Schwab, Alpaca, and Bitcoin");
+    seg.forEach(function (x) {
+      if (!ok(x[1])) return; var i = el("i"); i.style.width = (x[1] / tot * 100).toFixed(2) + "%"; i.style.background = x[2]; bar.appendChild(i);
+      var l = el("span"), sw = el("i"); sw.style.background = x[2]; kids(l, sw, document.createTextNode(x[0] + " " + Math.round(x[1] / tot * 100) + "%")); leg.appendChild(l);
+    });
+    kids(al, el("div", "bk-label", "Allocation"), bar, leg);
+    s.appendChild(al);
+    return s;
+  }
+
+  function accounts() {
+    var c = el("section", "bk-card"), a = S.account || {}, cr = S.crypto || {};
+    c.appendChild(el("h2", "bk-h", "Accounts"));
+    function row(name, sub, val, pl, pct) {
+      var r = el("div", "bk-row"), l = el("div", "bk-rl"), rr = el("div", "bk-rr");
+      kids(l, el("div", "bk-rn", name), el("div", "bk-sub", sub));
+      kids(rr, el("div", "bk-rv", money(val)), toneEl("div", "bk-rc", pl, ok(pl) ? smoney(pl) + " " + spct(pct) : "—"));
+      return kids(r, l, rr);
+    }
+    c.appendChild(row("Alpaca", "Trading desk · paper", a.equity, a.day_pl, a.day_plpc));
+    ((S.schwab || {}).accounts || []).forEach(function (x) { c.appendChild(row(x.name || "Schwab", "Schwab · view-only" + (x.day_excluded ? " · day excluded" : ""), x.total, x.day_pl, x.day_plpc)); });
+    if (ok(cr.value)) c.appendChild(row("Bitcoin", "Trezor · " + (cr.price_source || "price feed"), cr.value, cr.day_pl, cr.day_plpc));
+    return c;
+  }
+
+  function stopsBySym() {
+    var m = {};
+    (S.orders || []).forEach(function (o) {
+      if (String(o.type || "").indexOf("stop") >= 0 && String(o.side) === "sell" && ok(Number(o.stop_price))) m[o.symbol] = Number(o.stop_price);
+    });
+    return m;
+  }
+
+  function risk() {
+    var r = S.risk || {}, caps = r.caps || {}, c = el("section", "bk-card bk-risk");
+    c.appendChild(el("h2", "bk-h", "Risk"));
+    var g = el("div", "bk-rgrid"), cap = (caps.temp_open_risk_pct || {}).value, sn = (caps.single_name_cap_pct || {}).value;
+    function cell(lbl, val, frac, warn) {
+      var x = el("div", "bk-rcell" + (warn ? " warn" : "")); kids(x, el("div", "bk-label", lbl), el("div", "bk-sv", val));
+      if (frac != null) { var b = el("div", "bk-meter"), i = el("i"); i.style.width = Math.max(0, Math.min(100, frac * 100)).toFixed(1) + "%"; b.appendChild(i); x.appendChild(b); }
+      return x;
+    }
+    var orp = Number(r.open_risk_pct), lg = r.largest || {}, unp = r.unprotected || [];
+    var lgPct = ok(Number(lg.pct)) ? Number(lg.pct) : ok(Number(lg.weight_pct)) ? Number(lg.weight_pct) : null;
+    kids(g,
+      cell("Open risk", ok(orp) ? orp.toFixed(1) + "%" + (ok(cap) ? " of " + cap + "%" : "") : "—", ok(orp) && cap ? orp / cap : null, ok(orp) && cap && orp > cap),
+      cell("Largest name", (lg.symbol || "—") + (lgPct != null ? " " + lgPct.toFixed(1) + "%" : ""), lgPct != null && sn ? lgPct / sn : null, lgPct != null && sn && lgPct > sn),
+      cell("Unprotected", String(unp.length), null, unp.length > 0));
+    c.appendChild(g);
+    if (unp.length) c.appendChild(el("div", "bk-note bad", "No stop: " + unp.map(function (u) { return typeof u === "string" ? u : u.symbol; }).join(", ")));
+    return c;
+  }
+
+  function movers(rows) {
+    var m = rows.filter(function (r) { return ok(r.dpc); }).slice().sort(function (a, b) { return Math.abs(b.dpc) - Math.abs(a.dpc); }).slice(0, 5);
+    var c = el("section", "bk-card"); c.appendChild(el("h2", "bk-h", "Top movers"));
+    if (!m.length) { c.appendChild(el("div", "bk-empty", "No price changes yet.")); return c; }
+    var w = el("div", "bk-movers");
+    m.forEach(function (r) { var t = el("div", "bk-mover"); kids(t, el("b", null, r.sym), toneEl("span", "bk-mc", r.dpc, spct(r.dpc))); w.appendChild(t); });
+    c.appendChild(w); return c;
+  }
+
+  function positions(rows) {
+    var c = el("section", "bk-card"), st = stopsBySym(), alp = {};
+    (S.positions || []).forEach(function (p) { alp[p.symbol] = true; });
+    c.appendChild(el("h2", "bk-h", "Positions"));
+    if (!rows.length) { c.appendChild(el("div", "bk-empty", "No holdings reported yet.")); return c; }
+    rows.forEach(function (r) {
+      var row = el("div", "bk-row"), l = el("div", "bk-rl"), rr = el("div", "bk-rr"), sub = el("div", "bk-sub");
+      var nm = el("div", "bk-rn"); kids(nm, el("b", null, r.sym));
+      var pill;
+      if (r.btc) pill = el("span", "bk-tag", "Cold storage");
+      else if (alp[r.sym] && ok(st[r.sym]) && ok(r.px) && r.px) {
+        var dist = (st[r.sym] / r.px - 1) * 100;
+        pill = el("span", "bk-tag ok", "Stop " + money(st[r.sym]) + " · " + Math.abs(dist).toFixed(1) + "% away");
+      } else if (alp[r.sym]) pill = el("span", "bk-tag bad", "No stop");
+      else pill = el("span", "bk-tag", "Schwab · view-only");
+      nm.appendChild(pill);
+      sub.textContent = (r.name ? r.name + " · " : "") + (ok(Number(r.qty)) ? Number(r.qty).toLocaleString("en-US", { maximumFractionDigits: 6 }) + (r.btc ? " BTC" : " sh") : "") + (ok(r.px) ? " @ " + money(r.px) : "");
+      kids(l, nm, sub);
+      kids(rr, el("div", "bk-rv", money(r.val)), toneEl("div", "bk-rc", r.dpc, ok(r.dpc) ? spct(r.dpc) + " today" : "—"),
+        r.noBasis ? el("div", "bk-sub", "basis n/a") : toneEl("div", "bk-sub", r.unrl, smoney(r.unrl) + " total"));
+      c.appendChild(kids(row, l, rr));
+    });
+    return c;
+  }
+
+  function bubbles() {
+    var h = bubbleCard();
+    if (!h) return null;
+    var w = el("div", "bk-bubbles");
+    w.innerHTML = h;   // TDBubbles escapes every value it writes
+    return w;
+  }
+
+  /* Equity chart: inline SVG on a fixed viewBox that stretches to the card, so it needs no layout measuring. */
+  var SVGNS = "http://www.w3.org/2000/svg", CW = 600, CH = 180, CPAD = 6;
+  function svg(tag, attrs) { var e = document.createElementNS(SVGNS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); return e; }
+  function chartSvg(t, e) {
+    var pts = [];
+    for (var i = 0; i < (t || []).length; i++) if (ok(t[i]) && ok(e[i])) pts.push([t[i], e[i]]);
+    if (pts.length < 2) return el("div", "bk-empty", "No chart data for this range yet.");
+    var t0 = pts[0][0], t1 = pts[pts.length - 1][0], lo = Infinity, hi = -Infinity;
+    pts.forEach(function (q) { lo = Math.min(lo, q[1]); hi = Math.max(hi, q[1]); });
+    if (hi === lo) { hi += 1; lo -= 1; }
+    function X(v) { return ((v - t0) / ((t1 - t0) || 1) * (CW - 2 * CPAD) + CPAD).toFixed(1); }
+    function Y(v) { return (CH - CPAD - (v - lo) / (hi - lo) * (CH - 2 * CPAD)).toFixed(1); }
+    var up = pts[pts.length - 1][1] >= pts[0][1], col = up ? "#3ddc84" : "#ff5d73";
+    var d = pts.map(function (q, j) { return (j ? "L" : "M") + X(q[0]) + " " + Y(q[1]); }).join(" ");
+    var s = svg("svg", { viewBox: "0 0 " + CW + " " + CH, width: "100%", height: CH, preserveAspectRatio: "none", role: "img", "aria-label": "Equity chart, " + (up ? "up" : "down") + " over range" });
+    var gid = "bkg" + (up ? "u" : "d"), defs = svg("defs", {}), lg = svg("linearGradient", { id: gid, x1: 0, y1: 0, x2: 0, y2: 1 });
+    lg.appendChild(svg("stop", { offset: "0", "stop-color": col, "stop-opacity": ".22" }));
+    lg.appendChild(svg("stop", { offset: "1", "stop-color": col, "stop-opacity": "0" }));
+    defs.appendChild(lg); s.appendChild(defs);
+    s.appendChild(svg("line", { x1: CPAD, x2: CW - CPAD, y1: Y(pts[0][1]), y2: Y(pts[0][1]), stroke: "#3a3a3a", "stroke-dasharray": "3 4", "vector-effect": "non-scaling-stroke" }));
+    s.appendChild(svg("path", { d: d + " L" + X(t1) + " " + (CH - CPAD) + " L" + X(t0) + " " + (CH - CPAD) + " Z", fill: "url(#" + gid + ")" }));
+    s.appendChild(svg("path", { d: d, fill: "none", stroke: col, "stroke-width": "2", "stroke-linejoin": "round", "stroke-linecap": "round", "vector-effect": "non-scaling-stroke" }));
+    return s;
+  }
+  var chartFetching = {};
+  function fillChart(host) {
+    var series = null;
+    if (RANGE === "1D") { var cv = S.curve || {}; series = { t: cv.t, equity: cv.equity }; }
+    else { var hit = seriesCache[RANGE]; if (hit && Date.now() - hit.at < 120000) series = hit.d; }
+    if (series) { host.appendChild(chartSvg(series.t, series.equity)); return; }
+    host.appendChild(el("div", "bk-empty", "Loading chart…"));
+    var want = RANGE;
+    if (chartFetching[want]) return;
+    chartFetching[want] = true;
+    fetch("api/history?range=" + want, { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
+      chartFetching[want] = false;
+      seriesCache[want] = { at: Date.now(), d: d };
+      if (RANGE === want) render();
+    }).catch(function () {
+      chartFetching[want] = false;
+      seriesCache[want] = { at: Date.now(), d: { t: [], equity: [] } };
+      if (RANGE === want) render();
+    });
+  }
+
+  var lastMainHtml = "";
+  function render() {
+    if (!S) { clear(mv); mv.appendChild(el("div", "bk-card bk-empty", "Loading…")); return; }
+    var p = parts(), rows = holdings(), c = S.crypto || {};
+    var wrap = el("div", "bk"), left = el("div", "bk-main"), right = el("div", "bk-side");
+    kids(left, hero(p), freshness(), stats(p, rows), positions(rows), bubbles());
+    kids(right, accounts(), risk(), movers(rows));
+    kids(wrap, left, right);
+    var chartHost = wrap.querySelector("#mvchart");
+    if (chartHost) fillChart(chartHost);
+    var foot = el("div", "bk-foot", "Updated " + etStamp(S.ts_ms) + " · Schwab and Bitcoin are view-only; history covers the Alpaca account. Stock prices: Alpaca live trades; funds without a quote use their snapshot price. Bitcoin: " +
+      (c.price_source || "—") + (c.price_as_of_ms ? " at " + etStamp(c.price_as_of_ms) : "") + ". Change the Trezor amount in Home Assistant: Trezor Bitcoin helper." +
+      (ok(c.value) ? "" : " Bitcoin isn't counted yet: " + (c.qty_error || c.price_error || "waiting for the BTC price") + "."));
+    var box = el("div", "bk-root"); kids(box, wrap, foot);
+    var sig = box.innerHTML + "|" + bbMode + "|" + bbInfo + "|" + bbTip;
+    if (sig === lastMainHtml && mv.firstChild) return;
+    lastMainHtml = sig;
+    var apply = function () { clear(mv); mv.appendChild(box); };
     if (window.TDGuard) window.TDGuard(apply); else apply();
-    mv.querySelectorAll(".mv-ranges button").forEach(function (b) { b.onclick = function () { RANGE = b.dataset.r; render(); }; });
     syncBubbleChrome();
-    drawChart(false);
     scheduleBubbleFit();
   }
-  function patchMain(html) {
-    var box = document.createElement("div");
-    box.innerHTML = html;
-    var cur = mv.querySelectorAll("[data-k]"), nxt = box.querySelectorAll("[data-k]");
-    if (cur.length !== nxt.length) return false;
-    var i;
-    for (i = 0; i < cur.length; i++) if (cur[i].getAttribute("data-k") !== nxt[i].getAttribute("data-k")) return false;
-    for (i = 0; i < cur.length; i++) {
-      if (cur[i].className !== nxt[i].className) cur[i].className = nxt[i].className;
-      if (cur[i].getAttribute("style") !== nxt[i].getAttribute("style")) {
-        if (nxt[i].getAttribute("style")) cur[i].setAttribute("style", nxt[i].getAttribute("style"));
-      }
-      if (cur[i].innerHTML !== nxt[i].innerHTML) cur[i].innerHTML = nxt[i].innerHTML;
-    }
-    return true;
-  }
 
-  function drawChart(fromResize) {
-    var el = document.getElementById("mvchart"); if (!el || !window.uPlot) return;
-    function paint(t, e) {
-      if (!t || t.length < 2) {
-        if (!el.querySelector(".mv-empty")) el.textContent = "No chart data for this range yet.";
-        return;
-      }
-      if (chart && chart._range === RANGE) {
-        chart.setData([t, e]);
-        if (fromResize) chart.setSize({ width: el.clientWidth || 600, height: 240 });
-        return;
-      }
-      if (chart) { try { chart.destroy(); } catch (x) { /* ignore */ } chart = null; }
-      el.innerHTML = "";
-      var w = el.clientWidth || 600;
-      chart = new uPlot({ width: w, height: 240, legend: { show: false }, cursor: { y: false },
-        scales: { x: { time: true } },
-        axes: [{ stroke: "#b4b6bb", grid: { stroke: "#2e2e32" }, ticks: { stroke: "#2e2e32" } },
-               { stroke: "#b4b6bb", grid: { stroke: "#2e2e32" }, ticks: { stroke: "#2e2e32" }, size: 70, values: function (u, v) { return v.map(function (x) { return "$" + Math.round(x).toLocaleString(); }); } }],
-        series: [{}, { stroke: "#3e6ae1", width: 2.5, fill: "rgba(62,106,225,.16)" }] }, [t, e], el);
-      chart._range = RANGE;
-    }
-    if (RANGE === "1D") { var cv = S.curve || {}; paint(cv.t, cv.equity); return; }
-    var cached = seriesCache[RANGE];
-    if (cached && Date.now() - cached.at < 120000) { paint(cached.d.t, cached.d.equity); return; }
-    fetch("api/history?range=" + RANGE, { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
-      seriesCache[RANGE] = { at: Date.now(), d: d }; if (document.getElementById("mvchart") === el) paint(d.t, d.equity);
-    }).catch(function () { if (!el.querySelector(".mv-empty")) el.textContent = "Chart unavailable."; });
-  }
 
   var lastMain = 0, mainTimer = null, mainPending = false;
   function mainVisible() { return !mv.classList.contains("hidden"); }
@@ -347,13 +482,12 @@
   });
   window.addEventListener("resize", function () {
     if (mv.classList.contains("hidden")) return;
-    if (chart) chart.setSize({ width: (document.getElementById("mvchart") || {}).clientWidth || 600, height: 240 });
     render();
   });
   if (!window.TDShared) {
     fetch("api/state", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
       if (!window.TDShared && window.TDApplyState) window.TDApplyState(d);
-    }).catch(function () { if (mainVisible()) mv.innerHTML = '<div class="mv-card mv-empty">Can\'t reach the Trading Desk right now.</div>'; });
+    }).catch(function () { if (mainVisible()) { clear(mv); mv.appendChild(el("div", "bk-card bk-empty", "Can't reach the Trading Desk right now.")); } });
   }
   var hsh = location.hash.replace("#", "");
   show(hsh === "assets" ? "assets" : (hsh === "detail" || hsh === "desk") ? "desk" : "main", false);
