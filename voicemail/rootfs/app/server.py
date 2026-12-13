@@ -1,4 +1,1887 @@
-[... earlier output omitted: 1884 lines, 74154 characters dropped from the start ...]
+#!/usr/bin/env python3
+"""CallCatch: Your Personalized Voicemail, behind Supervisor ingress.
+
+The inbox lives in this App's /data store. CallCatch Voice posts transcripts
+and audio to /api/ingest with the configured bearer token. Clear, mark heard,
+and playback run here. sensor.inbound_voicemails is published for dashboards.
+
+legacy_pyscript=auto keeps the pyscript services when the legacy JSON file is
+present, so an existing install keeps working. Slug stays voicemail.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import mimetypes
+import os
+import pathlib
+import re
+import sys
+import tempfile
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
+
+import agent_calls
+import call_summary
+import contacts_sync
+import drive_backend
+import freebusy
+import gdit_copy
+import gdit_redact
+import inbox_store
+import legacy_import
+import notify_outbox
+import smtp_send
+import notify_render
+import notify_send
+import sender_domain
+import share_import
+import telnyx_capture
+
+APP_DIR = pathlib.Path(__file__).resolve().parent
+STATIC = APP_DIR / "static"
+EXAMPLE = APP_DIR / "example_voicemails.json"
+VERSION = "0.9.1"
+AUDIO_LIMIT = 25 * 1024 * 1024
+SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
+RT = web.AppKey("rt", dict)
+
+OPTIONS_PATH = os.environ.get("VM_OPTIONS", "/data/options.json")
+
+
+def load_options() -> dict:
+    try:
+        with open(OPTIONS_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+OPTS = load_options()
+PORT = int(os.environ.get("VM_PORT", "8099"))
+MOCK = bool(OPTS.get("mock")) or os.environ.get("VM_MOCK") == "1"
+SENSOR = (OPTS.get("sensor_entity") or "sensor.inbound_voicemails").strip()
+# Blank unless the user sets one. No built-in speaker name.
+MEDIA_PLAYER = (OPTS.get("media_player") or "").strip()
+_SECRETS: list[str] = []
+
+
+def remember_secret(value: Any) -> None:
+    text = str(value or "")
+    if len(text) >= 8 and text not in _SECRETS:
+        _SECRETS.append(text)
+
+
+for _secret_key in (
+    "ingest_token",
+    "google_service_account_json",
+    "google_oauth_client_secret",
+    "google_oauth_refresh_token",
+    "voice_trust_token",
+    "icloud_app_password",
+    "icloud_apple_id",
+    "agent_token",
+    "agentmail_api_key",
+    "smtp_password",
+    "telnyx_api_key",
+    "xai_api_key",
+):
+    remember_secret(OPTS.get(_secret_key))
+
+INGEST_TOKEN = str(OPTS.get("ingest_token") or "")
+
+
+def _int_opt(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        val = int(OPTS.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, val))
+
+
+# 0.7.0 phone agent (CallCatch Line).  Its own bearer, never the ingest token:
+# a token equal to ingest_token (or shorter than 32 chars) disables the routes.
+_raw_agent_token = str(OPTS.get("agent_token") or "")
+AGENT_TOKEN = (
+    _raw_agent_token
+    if len(_raw_agent_token) >= 32 and _raw_agent_token != INGEST_TOKEN
+    else ""
+)
+AGENT_INACTIVITY_S = _int_opt("agent_inactivity_s", 180, 60, 1800)
+HOOK_EXPECTED = bool(OPTS.get("hook_expected", False))
+HOOK_GRACE_S = _int_opt("hook_grace_s", 120, 0, 900)
+FREEBUSY_CALENDARS = freebusy.parse_calendars(OPTS.get("freebusy_calendars", "calendar.home,calendar.shared"))
+FREEBUSY_WINDOW = freebusy.parse_window(OPTS.get("freebusy_window", "08:00-18:00"))
+# G1: one deterministic mail route (AgentMail REST), no LLM drain.
+MAIL_BACKEND = str(OPTS.get("mail_backend") or "off").strip()
+if MAIL_BACKEND not in ("off", "agentmail", "smtp"):
+    MAIL_BACKEND = "off"
+MAIL_TO = notify_send.parse_recipient(OPTS.get("mail_to", ""))  # one Proton address, or ""
+_inbox = str(OPTS.get("agentmail_inbox") or "").strip().lower()
+AGENTMAIL_INBOX = _inbox if notify_send.sender_allowed(_inbox) else ""
+if _inbox and not AGENTMAIL_INBOX:
+    # Value not echoed.  Only the CallCatch sender allowlist may send.
+    logging.getLogger("voicemail").warning("agentmail_inbox refused: not on the CallCatch sender allowlist; email off")
+AGENTMAIL_API_KEY = str(OPTS.get("agentmail_api_key") or "")
+# 0.8.12: SMTP through Proton Bridge on the Mac mini (rule 7).  Private host only,
+# TLS always, Bridge certificate pinned by SHA-256, From = Bryson's Proton address.
+SMTP = smtp_send.Config(
+    host=str(OPTS.get("smtp_host") or ""),
+    port=_int_opt("smtp_port", 1026, 1, 65535),
+    security=str(OPTS.get("smtp_security") or "starttls").strip().lower(),
+    username=str(OPTS.get("smtp_username") or ""),
+    password=str(OPTS.get("smtp_password") or ""),
+    from_addr=str(OPTS.get("smtp_from") or ""),
+    from_name=str(OPTS.get("smtp_from_name") or smtp_send.DEFAULT_NAME),
+    pin=str(OPTS.get("smtp_tls_sha256") or ""),
+    timeout=_int_opt("smtp_timeout_s", 20, 5, 60),
+)
+if MAIL_BACKEND == "smtp" and SMTP.problem():
+    # Code only; no value is echoed.
+    logging.getLogger("voicemail").warning("smtp not ready: %s; email off", SMTP.problem())
+MAIL_FROM = SMTP.from_addr if MAIL_BACKEND == "smtp" else AGENTMAIL_INBOX
+# Off: do not register a domain or create an inbox.  The key stays in this process.
+SENDER_DOMAIN_SETUP = bool(OPTS.get("agentmail_domain_setup", False))
+PANEL_BASE_URL = str(OPTS.get("panel_base_url") or "").strip()  # blank: email names the sidebar, no link
+EMAIL_FULL_NUMBER = bool(OPTS.get("email_full_number", False))  # off: last 4 only (opt-in at install)
+GDIT_REDACT_WORDS = str(OPTS.get("gdit_redact_words") or "")  # private deny-list; never in the repo
+_GDIT_WORDS_N = gdit_redact.set_private_words(GDIT_REDACT_WORDS)
+GDIT_WORK_COPY = bool(OPTS.get("gdit_work_copy", False))  # off: no work-hours copy (opt-in later)
+PUSH_SERVICE = str(OPTS.get("push_service") or "").strip()
+if PUSH_SERVICE.startswith("notify."):
+    PUSH_SERVICE = PUSH_SERVICE[len("notify."):]
+LATE_UPDATE_PUSH = bool(OPTS.get("late_update_push", True))
+TIMEOUT_NOTIFY_PER_DAY = _int_opt("timeout_notify_per_day", 20, 1, 200)
+# Carrier recordings.  Keys come from the add-on option, else the matching env
+# name.  They are remembered so a log line that ever contained one is scrubbed.
+TELNYX_API_KEY = str(OPTS.get("telnyx_api_key") or os.environ.get("TELNYX_API_KEY") or "")
+XAI_API_KEY = str(OPTS.get("xai_api_key") or os.environ.get("XAI_API_KEY") or "")
+remember_secret(TELNYX_API_KEY)
+remember_secret(XAI_API_KEY)
+XAI_STT_MODEL = str(OPTS.get("xai_stt_model") or "grok-voice-transcribe-2.0").strip() or "grok-voice-transcribe-2.0"
+TELNYX_DELETE = bool(OPTS.get("telnyx_delete_remote", True))
+TELNYX_POLL_S = _int_opt("telnyx_poll_s", 30, 15, 300)
+RECORDING_GRACE_S = _int_opt("recording_grace_s", 180, 30, 900)
+# Both keys are required.  One without the other must not hold every email for the grace window.
+if bool(TELNYX_API_KEY) != bool(XAI_API_KEY):
+    _missing = "xai_api_key" if TELNYX_API_KEY else "telnyx_api_key"
+    logging.getLogger("voicemail").warning("recording capture off: %s is blank", _missing)
+# 0.8.1: only these Telnyx connections are ever read, transcribed, emailed, or
+# deleted.  Blank or invalid means capture stays off (fail closed).
+TELNYX_CONNECTION_IDS = telnyx_capture.parse_connection_ids(OPTS.get("telnyx_connection_ids"))
+if TELNYX_API_KEY and XAI_API_KEY and not TELNYX_CONNECTION_IDS:
+    logging.getLogger("voicemail").warning("recording capture off: telnyx_connection_ids is blank or invalid")
+CAPTURE_ON = bool(TELNYX_API_KEY and XAI_API_KEY and TELNYX_CONNECTION_IDS)
+# CallCatch Voice owns the allow / block lists in its /data. The inbox edits
+# them through its own ingress-gated routes, which forward with this bearer
+# to Voice on the Supervisor network. Blank = lists not editable here.
+_TRUST_URL_RE = re.compile(r"^http://([a-z0-9][a-z0-9\-]{0,62}):(\d{2,5})/?$")
+
+
+def voice_trust_base(raw: Any) -> str:
+    """Only http://<addon-hostname>:<port>. No dots, so never a public host."""
+    text = str(raw or "").strip()
+    m = _TRUST_URL_RE.fullmatch(text)
+    if not m:
+        return ""
+    return f"http://{m.group(1)}:{m.group(2)}"
+
+
+VOICE_TRUST_BASE = voice_trust_base(OPTS.get("voice_trust_url"))
+VOICE_TRUST_TOKEN = str(OPTS.get("voice_trust_token") or "")
+
+
+def _token_from_s6_env(name: str) -> str:
+    """S6 keeps container env under /run/s6/container_environment/NAME."""
+    for base in ("/run/s6/container_environment", "/var/run/s6/container_environment"):
+        path = pathlib.Path(base) / name
+        try:
+            val = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if val:
+            return val
+    return ""
+
+
+def _supervisor_token() -> str:
+    return (
+        os.environ.get("SUPERVISOR_TOKEN")
+        or os.environ.get("HASSIO_TOKEN")
+        or _token_from_s6_env("SUPERVISOR_TOKEN")
+        or _token_from_s6_env("HASSIO_TOKEN")
+        or ""
+    ).strip()
+
+
+def _in_ha() -> bool:
+    return bool(_supervisor_token())
+
+
+IN_HA = False
+_raw_allow = os.environ.get("VM_ALLOW", "172.30.0.0/16")
+ALLOW = [a for a in _raw_allow.split(",") if a]
+if MOCK and not _in_ha():
+    ALLOW = []
+SUPERVISOR_INGRESS_IP = os.environ.get("VM_INGRESS_IP", "172.30.32.2").strip() or "172.30.32.2"
+
+logging.basicConfig(
+    level=getattr(logging, str(OPTS.get("log_level", "info")).upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s voicemail: %(message)s",
+    stream=sys.stdout,
+)
+log = logging.getLogger("voicemail")
+
+# 0.4.2: drop only successful (2xx) access lines for exactly GET /api/health (Supervisor watchdog / HEALTHCHECK).
+# Anchored on the full request line + status, so errors, other methods, query strings and /api/healthz still log.
+# aiohttp default access format: %a %t "%r" %s ... -> match from line start so a UA/Referer
+# containing the health request line cannot hide another request.
+_HEALTH_OK = re.compile(r'^\S+ \[[^\]]*\] "GET /api/health HTTP/1\.[01]" 2\d\d ')
+
+
+class NoHealthAccess(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return _HEALTH_OK.match(record.getMessage()) is None
+
+PHONE_RE = re.compile(r"(?<!\d)(\+?1?[\s\-.]?\(?\d{3}\)?[\s\-.]?\d{3}[\s\-.]?\d{4})(?!\d)")
+
+
+def redact(text: Any) -> str:
+    rendered = str(text)
+    tok = _supervisor_token()
+    if tok and len(tok) >= 4:
+        rendered = rendered.replace(tok, "***")
+    for secret in _SECRETS:
+        if secret and secret in rendered:
+            rendered = rendered.replace(secret, "***")
+    if "PRIVATE KEY" in rendered:
+        return "[redacted]"
+    return rendered
+
+
+def digits(n: Any) -> str:
+    return inbox_store.digits(n)
+
+
+def tel_href(caller: Any) -> str | None:
+    return inbox_store.tel_href(caller)
+
+
+def data_dir() -> pathlib.Path:
+    override = (os.environ.get("VM_DATA_DIR") or "").strip()
+    if override:
+        return pathlib.Path(override)
+    default = pathlib.Path("/data/callcatch")
+    parent = default.parent
+    if parent.is_dir() and os.access(parent, os.W_OK):
+        return default
+    # Local preview has no Supervisor /data volume.
+    if MOCK:
+        return pathlib.Path(tempfile.gettempdir()) / "callcatch"
+    return default
+
+
+def audio_dir_option() -> pathlib.Path | None:
+    raw = (os.environ.get("VM_AUDIO_DIR") or OPTS.get("audio_dir") or "").strip()
+    if not raw or raw in (".", "/"):
+        return None
+    return pathlib.Path(raw)
+
+
+def audio_root() -> pathlib.Path:
+    """New recordings. /media/callcatch, else /share/callcatch, else /data. Never /local."""
+    override = (os.environ.get("VM_AUDIO_ROOT") or "").strip()
+    if override:
+        return pathlib.Path(override)
+    for parent in (pathlib.Path("/media"), pathlib.Path("/share")):
+        if parent.is_dir() and os.access(parent, os.W_OK):
+            return parent / "callcatch"
+    return data_dir() / "audio"
+
+
+def legacy_paths() -> list[pathlib.Path]:
+    return legacy_import.legacy_candidates(os.environ.get("VM_LEGACY_PATHS", ""))
+
+
+def legacy_enabled() -> bool:
+    setting = OPTS.get("legacy_pyscript", "auto")
+    return inbox_store.legacy_mode(setting, legacy_import.legacy_file_exists(legacy_paths()))
+
+
+def storage_backend() -> str:
+    val = str(OPTS.get("storage_backend") or "local").strip()
+    return val if val in ("local", "google_drive") else "local"
+
+
+def keep_local_copy() -> bool:
+    if "keep_local_copy" not in OPTS:
+        return True
+    return bool(OPTS.get("keep_local_copy"))
+
+
+def drive_ready() -> bool:
+    if storage_backend() != "google_drive":
+        return False
+    if not str(OPTS.get("google_drive_folder_id") or "").strip():
+        return False
+    if drive_backend.parse_service_account(str(OPTS.get("google_service_account_json") or "")):
+        return True
+    return bool(
+        str(OPTS.get("google_oauth_refresh_token") or "").strip()
+        and str(OPTS.get("google_oauth_client_id") or "").strip()
+        and str(OPTS.get("google_oauth_client_secret") or "").strip()
+    )
+
+
+def mirror_dirs() -> list[pathlib.Path]:
+    paths = []
+    for part in os.environ.get("VM_MIRROR_DIRS", "").split(","):
+        part = part.strip()
+        if part:
+            paths.append(pathlib.Path(part))
+    paths.extend(
+        [
+            pathlib.Path("/media/voicemail"),
+            pathlib.Path("/share/twilio_house_voice/voicemail"),
+        ]
+    )
+    legacy_audio = audio_dir_option()
+    if legacy_audio is not None:
+        paths.append(legacy_audio)
+    return paths
+
+
+def pretty_date_short(item: dict) -> str:
+    return (
+        item.get("date_display")
+        or item.get("timestamp_display")
+        or (str(item.get("date") or "")[:10])
+        or ""
+    )
+
+
+# Display labels only. Saved text keeps whatever the bridge wrote (often "House:").
+_SPEAKER_LINE = re.compile(
+    r"^(?P<indent>[ \t]*)(?P<label>house|assistant|agent|caller)[ \t]*:[ \t]*(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+
+
+def map_speaker_line(line: str) -> str:
+    """Map a leading speaker prefix. house/assistant/agent → Assistant, caller → Caller."""
+    match = _SPEAKER_LINE.match(line)
+    if not match:
+        return line
+    name = "Caller" if match.group("label").casefold() == "caller" else "Assistant"
+    rest = match.group("rest")
+    indent = match.group("indent")
+    if rest:
+        return f"{indent}{name}: {rest}"
+    return f"{indent}{name}:"
+
+
+def map_speaker_text(text: Any) -> Any:
+    """Display-only speaker labels. Non-strings and stored records are not rewritten."""
+    if not isinstance(text, str) or not text:
+        return text
+    parts = re.split(r"(\r\n|\n|\r)", text)
+    return "".join(
+        part if part in ("\n", "\r\n", "\r") else map_speaker_line(part) for part in parts
+    )
+
+
+def audio_file_for(call_id: str) -> pathlib.Path | None:
+    """Read-only lookup in the legacy audio_dir option. Not a write target."""
+    root = audio_dir_option()
+    safe = inbox_store.safe_id(call_id)
+    if not safe or root is None or not root.is_dir():
+        return None
+    for ext in inbox_store.AUDIO_EXTS:
+        path = root / f"{safe}.{ext}"
+        if path.is_file():
+            return path
+    return None
+
+
+def normalize_item(raw: dict) -> dict:
+    caller = (
+        raw.get("caller_title")
+        or raw.get("caller_pretty")
+        or raw.get("caller_display")
+        or raw.get("caller")
+        or "Unknown"
+    )
+    number = raw.get("caller_pretty") or raw.get("caller_display") or raw.get("caller") or ""
+    cid = str(raw.get("call_id") or "").strip()
+    audio_url = raw.get("audio_url") or ""
+    has_audio = bool(raw.get("has_audio")) or bool(audio_url) or bool(cid and audio_file_for(cid))
+    snippet_raw = raw.get("snippet") or ""
+    transcript_raw = raw.get("transcript") or snippet_raw or ""
+    summary = call_summary.for_display(call_summary.stored_or_extract(raw))
+    facts = call_summary.card(raw)
+    follow_state = inbox_store.effective_followup(raw)
+    return {
+        "voicemail_id": raw.get("voicemail_id") or raw.get("message_id") or cid,
+        "caller_title": str(caller),
+        "caller_pretty": str(number),
+        "caller_digits": digits(raw.get("caller") or number),
+        "tel": tel_href(raw.get("caller") or number),
+        "date_display": pretty_date_short(raw),
+        "timestamp_display": raw.get("timestamp_display") or pretty_date_short(raw),
+        "snippet": map_speaker_text(snippet_raw[:180] if isinstance(snippet_raw, str) else snippet_raw),
+        "transcript": map_speaker_text(transcript_raw),
+        "heard": bool(raw.get("heard")),
+        "has_audio": has_audio,
+        "audio_url": audio_url,
+        "call_id": cid,
+        "duration_sec": int(raw.get("duration_sec") or 0),
+        "duration_display": raw.get("duration_display") or "",
+        "missed_call": bool(raw.get("missed_call")),
+        "business": bool(raw.get("business")),
+        "short_id": raw.get("short_id") or "",
+        "stir": inbox_store.stir_summary(raw.get("stir_verstat")),
+        "trust_verdict": raw.get("trust_verdict") or "",
+        "summary": summary,
+        "followup_state": follow_state,
+        "triage": inbox_store.triage_bucket(raw),
+        "followup_due": str(raw.get("followup_due") or "") if follow_state == "snoozed" else "",
+        "alert_silent": call_summary.alert_silent(raw),
+        "known_contact": call_summary.known_contact(raw),
+        "card": facts,
+        "draft": call_summary.build_draft(facts),
+        "history": inbox_store.masked_history(raw),
+        **callback_view(raw),
+        # 0.5.5: list preview is always masked server-side (never the raw snippet). Detail keeps full text.
+        "preview": (summary.get("reason") or "")
+        or call_summary.fallback_line({"snippet": map_speaker_text(snippet_raw) if isinstance(snippet_raw, str) else ""})
+        or call_summary.fallback_line({"transcript": map_speaker_text(transcript_raw) if isinstance(transcript_raw, str) else ""}),
+        "recording_verbatim": bool(raw.get("recording_verbatim")),
+    }
+
+
+def read_store_file() -> dict | None:
+    """Legacy read path when the Core sensor is unreachable."""
+    for path in legacy_paths():
+        if not path.is_file():
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            log.warning("store %s: %s", path.name, type(exc).__name__)
+            continue
+        if isinstance(data, dict):
+            values = list(data.values())
+            items = values if values and isinstance(values[0], dict) else []
+
+            def _key(it):
+                return str(it.get("date") or it.get("detected_at") or "")
+
+            items.sort(key=_key, reverse=True)
+            return {
+                "state": str(len(items)),
+                "attributes": {
+                    "voicemails": items,
+                    "unheard": sum(1 for x in items if not x.get("heard")),
+                    "source": "file",
+                },
+            }
+    return None
+
+
+MAX_STORE_BYTES = 8_000_000
+MASK_CHAR = "\u2022"
+
+
+def read_store_rows() -> dict[str, dict] | None:
+    """Full pyscript rows keyed by voicemail_id, read-only.
+
+    The pyscript sensor may publish redacted rows (masked numbers, no
+    transcript). The full rows live in the pyscript store file, which this
+    add-on already maps read-only. None means no readable store, so the
+    caller falls back to the sensor rows as they are.
+    """
+    for path in legacy_paths():
+        if not path.is_file():
+            continue
+        try:
+            if path.stat().st_size > MAX_STORE_BYTES:
+                log.warning("store %s: too-large", path.name)
+                continue
+            # Read-only. Never open this path for write.
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            log.warning("store %s: %s", path.name, type(exc).__name__)
+            continue
+        if not isinstance(data, dict):
+            continue
+        return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+    return None
+
+
+def merge_store_row(sensor_row: dict, full: dict[str, dict] | None) -> dict:
+    """Overlay the full store row on a sensor row, joined by voicemail_id.
+
+    Sensor order, heard state and computed display fields are kept; numbers,
+    transcript and snippet come from the store. A caller_title the sensor
+    masked is dropped so the full number is shown instead.
+    """
+    if not full:
+        return sensor_row
+    vid = str(sensor_row.get("voicemail_id") or "")
+    key = vid if vid in full else None
+    if key is None and vid.startswith("vm-"):
+        # The redacted sensor publishes a number-derived id as "vm-<short_id>".
+        sid = vid[3:].upper()
+        for k, r in full.items():
+            if str(r.get("short_id") or pyscript_short_id(k)).upper() == sid:
+                key = k
+                break
+    if key is None:
+        return sensor_row
+    row = full[key]
+    merged = dict(sensor_row)
+    for field, value in row.items():
+        if field == "heard":
+            continue
+        if value in (None, "") and merged.get(field) not in (None, ""):
+            continue
+        merged[field] = value
+    title = merged.get("caller_title")
+    if isinstance(title, str) and MASK_CHAR in title:
+        merged.pop("caller_title", None)
+    merged["voicemail_id"] = key  # full id, so clear/mark-heard hit the store key
+    merged.pop("redacted", None)
+    return merged
+
+
+def pyscript_short_id(vid: str) -> str:
+    """Same FNV-1a 64-bit short id the pyscript computes (_short_id)."""
+    h = 14695981039346656037
+    for b in str(vid).encode("utf-8"):
+        h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016X}"[-10:]
+
+
+def token_ok(presented: str, expected: str) -> bool:
+    if not expected or not presented:
+        return False
+    left = hashlib.sha256(presented.encode("utf-8")).digest()
+    right = hashlib.sha256(expected.encode("utf-8")).digest()
+    return hmac.compare_digest(left, right)
+
+
+def _box(app) -> dict:
+    """Mutable runtime state.
+
+    aiohttp freezes the Application mapping once startup begins, so later
+    updates go in this dict, which is inserted before the app starts.
+    """
+    box = app.get(RT)
+    if isinstance(box, dict):
+        return box
+    box = {}
+    app[RT] = box
+    return box
+
+
+def ensure_runtime(app: web.Application) -> inbox_store.VoicemailStore:
+    box = _box(app)
+    existing = box.get("store")
+    if existing is not None:
+        return existing
+    store = inbox_store.VoicemailStore(data_dir() / "inbox.json", audio_root())
+    box["store"] = store
+    # While pyscript still owns the live inbox, do not snapshot it or write the
+    # once-only marker. The copy runs on the start where legacy mode is off.
+    if legacy_enabled():
+        box["migration"] = {"status": "deferred"}
+    else:
+        box["migration"] = legacy_import.import_legacy_once(
+            store,
+            legacy_paths(),
+            data_dir() / "legacy_import.json",
+            mirror_dirs(),
+        )
+    if drive_ready() and box.get("session") is not None:
+        client = _build_drive_client(app)
+        queue = drive_backend.DriveQueue(
+            data_dir() / "drive_queue.json",
+            client,
+            store,
+            keep_local_copy(),
+        )
+        box["drive_client"] = client
+        box["drive_queue"] = queue
+        for item in store.list_items():
+            if item.get("drive_status") != "uploaded":
+                queue.enqueue_upload(str(item.get("voicemail_id") or ""))
+    box["sensor_dirty"] = True
+    return store
+
+
+def _build_drive_client(app: web.Application) -> drive_backend.DriveClient:
+    raw = str(OPTS.get("google_service_account_json") or "")
+    account = drive_backend.parse_service_account(raw)
+    oauth = None
+    if account is None:
+        oauth = {
+            "refresh_token": str(OPTS.get("google_oauth_refresh_token") or ""),
+            "client_id": str(OPTS.get("google_oauth_client_id") or ""),
+            "client_secret": str(OPTS.get("google_oauth_client_secret") or ""),
+        }
+        if account is None and raw:
+            remember_secret(raw)
+
+    async def transport(method, url, headers, body):
+        session = _box(app).get("session")
+        if session is None:
+            raise RuntimeError("no-session")
+        timeout = ClientTimeout(total=60)
+        async with session.request(method, url, headers=headers, data=body, timeout=timeout) as resp:
+            return resp.status, await resp.read()
+
+    return drive_backend.DriveClient(
+        folder_id=str(OPTS.get("google_drive_folder_id") or ""),
+        service_account=account,
+        oauth=oauth,
+        transport=transport,
+        secrets=list(_SECRETS),
+        log=log,
+    )
+
+
+async def ha_get_state(session: ClientSession, entity_id: str) -> dict | None:
+    if MOCK and not _in_ha():
+        return json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    if _in_ha():
+        url = f"http://supervisor/core/api/states/{entity_id}"
+        hdr = {"Authorization": f"Bearer {_supervisor_token()}"}
+        try:
+            async with session.get(url, headers=hdr) as resp:
+                if resp.status == 200:
+                    return await resp.json()
+                log.warning("states %s -> HTTP %s", entity_id, resp.status)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("states %s error: %s", entity_id, type(exc).__name__)
+    store = read_store_file()
+    if store:
+        return store
+    return None
+
+
+async def ha_call_service(
+    session: ClientSession, domain: str, service: str, data: dict | None = None
+) -> tuple[int, Any]:
+    if MOCK and not _in_ha():
+        return 200, {"ok": True, "mock": True, "domain": domain, "service": service, "data": data}
+    if not _in_ha():
+        return 503, {"ok": False, "error": "not-in-ha"}
+    url = f"http://supervisor/core/api/services/{domain}/{service}"
+    hdr = {
+        "Authorization": f"Bearer {_supervisor_token()}",
+        "Content-Type": "application/json",
+    }
+    # SA L4 (0.8.12): bounded, so a hung HA cannot stall the capture loop in an alert hook.
+    async with session.post(url, headers=hdr, json=data or {}, timeout=ClientTimeout(total=10)) as resp:
+        try:
+            body = await resp.json(content_type=None)
+        except Exception:
+            body = await resp.text()
+        return resp.status, body
+
+
+_EVENT_TYPE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+CALLBACK_EVENT = "callcatch_callback_requested"
+# 0.8.12: the only other event this App may fire (a failed Telnyx delete).  Payload has no PII.
+ALLOWED_EVENTS = frozenset({CALLBACK_EVENT, "callcatch_telnyx_delete_failed"})
+
+
+def _log_safe(message: str) -> None:
+    """Info log with phone runs masked. Never pass tokens or raw numbers on purpose."""
+    log.info("%s", call_summary.mask_phone_runs(message))
+
+
+def callback_view(raw: dict) -> dict:
+    """Admin panel fields. The note is plain text; it is not copied onto the sensor."""
+    status = str(raw.get("callback_status") or "")
+    if status not in inbox_store.CALLBACK_STATUSES:
+        status = ""
+    note = re.sub(r"\s+", " ", call_summary.plain_text(raw.get("callback_note") or "")).strip()[:160]
+    return {
+        "callback_status": status,
+        "callback_requested_at": str(raw.get("callback_requested_at") or "") if status else "",
+        "callback_status_at": str(raw.get("callback_status_at") or "") if status else "",
+        "callback_note": note if status else "",
+    }
+
+
+def callback_event_data(item: dict, requested_at: str) -> dict:
+    """HA event payload. Masked like the sensor: no full From number.
+
+    The shared sensor never publishes the raw caller, so this event does not
+    either. Display name is the spoken name when there is one.
+    """
+    summary = call_summary.stored_or_extract(item)
+    sensor_bits = call_summary.for_sensor(summary)
+    reason = (sensor_bits.get("summary_reason") or call_summary.fallback_line(item) or "")[:120]
+    name = call_summary.mask_phone_runs(call_summary.plain_text(summary.get("name") or "")).strip()[:80]
+    if not name:
+        label = call_summary.caller_label(item)
+        if label and "•" not in label and any(ch.isalpha() for ch in label):
+            name = label[:80]
+    caller = item.get("caller") or item.get("caller_pretty") or ""
+    return {
+        "voicemail_id": str(item.get("voicemail_id") or ""),
+        "from_masked": call_summary.mask_number(call_summary.strip_format(caller)),
+        "display_name": name,
+        "summary": reason,
+        "requested_at": requested_at,
+    }
+
+
+def _masked_from(item: dict) -> str:
+    caller = item.get("caller") or item.get("caller_pretty") or ""
+    return call_summary.mask_number(call_summary.strip_format(caller)) or "none"
+
+
+async def ha_fire_event(session: ClientSession | None, event_type: str, data: dict) -> tuple[int, Any]:
+    """POST one Home Assistant event. This never places a call."""
+    if event_type not in ALLOWED_EVENTS or not _EVENT_TYPE.fullmatch(event_type):
+        return 400, {"ok": False, "error": "bad-event"}
+    vid = str((data or {}).get("voicemail_id") or "")[:80]
+    if not _in_ha():
+        _log_safe(f"event {event_type} mock id={vid}")
+        return 200, {"ok": True, "mock": True}
+    if session is None:
+        _log_safe(f"event {event_type} skipped id={vid}")
+        return 0, {"skipped": True}
+    url = f"http://supervisor/core/api/events/{event_type}"
+    hdr = {
+        "Authorization": f"Bearer {_supervisor_token()}",
+        "Content-Type": "application/json",
+    }
+    try:
+        async with session.post(url, headers=hdr, json=data or {}, timeout=ClientTimeout(total=10)) as resp:
+            try:
+                body = await resp.json(content_type=None)
+            except Exception:
+                body = await resp.text()
+            if not 200 <= resp.status < 300:
+                log.warning("event %s HTTP %s", event_type, resp.status)
+            return resp.status, body
+    except Exception as exc:  # noqa: BLE001
+        log.warning("event %s error: %s", event_type, type(exc).__name__)
+        return 0, {"ok": False}
+
+
+async def ha_set_state(session: ClientSession, entity_id: str, payload: dict) -> tuple[int, Any]:
+    if not _in_ha():
+        return 0, {"skipped": True}
+    url = f"http://supervisor/core/api/states/{entity_id}"
+    hdr = {
+        "Authorization": f"Bearer {_supervisor_token()}",
+        "Content-Type": "application/json",
+    }
+    try:
+        async with session.post(url, headers=hdr, json=payload) as resp:
+            try:
+                body = await resp.json(content_type=None)
+            except Exception:
+                body = await resp.text()
+            return resp.status, body
+    except Exception as exc:  # noqa: BLE001
+        log.warning("set state failed: %s", type(exc).__name__)
+        return 0, {"ok": False}
+
+
+async def publish_now(app: web.Application) -> bool:
+    if legacy_enabled() or not _in_ha():
+        return True
+    if not SENSOR_RE.fullmatch(SENSOR):
+        log.warning("sensor entity refused")
+        return False
+    session = _box(app).get("session")
+    store = _box(app).get("store")
+    if session is None or store is None:
+        return False
+    payload = inbox_store.sensor_state(store.list_items())
+    if AGENT_TOKEN:
+        # R3-L1: phone-agent notices closed unsent after a long hold (count only).
+        _calls, outbox = ensure_agent(app)
+        payload.setdefault("attributes", {})["notices_expired"] = outbox.counts()["expired"]
+    status, _body = await ha_set_state(session, SENSOR, payload)
+    if 200 <= status < 300:
+        return True
+    log.warning("sensor publish HTTP %s", status)
+    return False
+
+
+def _ip_allowed(peer: str) -> bool:
+    if not ALLOW:
+        return True
+    if peer in ALLOW:
+        return True
+    for entry in ALLOW:
+        if entry.endswith("/16") and entry.count(".") >= 1:
+            prefix = ".".join(entry.split("/")[0].split(".")[:2]) + "."
+            if peer.startswith(prefix):
+                return True
+        if entry.endswith("/24"):
+            prefix = ".".join(entry.split("/")[0].split(".")[:3]) + "."
+            if peer.startswith(prefix):
+                return True
+    return False
+
+
+def deny_client(request: web.Request) -> web.Response | None:
+    if not ALLOW:
+        return None
+    peer = request.remote or ""
+    if not _ip_allowed(peer):
+        return web.Response(status=403, text="forbidden")
+    return None
+
+
+def _ingress_user_id(request: web.Request) -> str:
+    return (
+        (request.headers.get("X-Remote-User-Id") or "").strip()
+        or (request.headers.get("X-Hass-User-ID") or "").strip()
+    )
+
+
+def deny_mutation(request: web.Request) -> web.Response | None:
+    """Gate clear/play/mark_heard to authenticated Supervisor ingress sessions."""
+    denied = deny_client(request)
+    if denied:
+        return denied
+    # CSRF: a browser POST from another site/origin carries Sec-Fetch-Site.
+    if str(getattr(request, "method", "") or "").upper() == "POST":
+        site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if site and site != "same-origin":
+            return web.json_response({"ok": False, "error": "cross-site"}, status=403)
+    peer = request.remote or ""
+    if peer != SUPERVISOR_INGRESS_IP:
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "ingress-only",
+                "detail": "mutations require Supervisor ingress proxy",
+            },
+            status=403,
+        )
+    if not _ingress_user_id(request):
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "ingress-user-required",
+                "detail": "mutations require X-Remote-User-Id from HA ingress session",
+            },
+            status=403,
+        )
+    return None
+
+
+def bearer_header(request: web.Request) -> str:
+    """Authorization bearer only. Body fields and other headers are not tokens."""
+    auth = request.headers.get("Authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def deny_sensitive_read(request: web.Request) -> web.Response | None:
+    """Inbox, audio, and diag: ingress session, or the ingest bearer.
+
+    A sibling on 172.30.0.0/16 without one of those is refused.
+    """
+    denied = deny_client(request)
+    if denied:
+        return denied
+    if token_ok(bearer_header(request), INGEST_TOKEN):
+        return None
+    return deny_mutation(request)
+
+
+def media_source_for(item: dict | None) -> str | None:
+    if not item or not item.get("audio_local") or not item.get("audio_name"):
+        return None
+    root = audio_root().resolve()
+    media = pathlib.Path("/media").resolve()
+    try:
+        rel = root.relative_to(media)
+    except ValueError:
+        return None
+    name = pathlib.Path(str(item["audio_name"])).name
+    prefix = rel.as_posix()
+    if prefix == ".":
+        return f"media-source://media_source/local/{name}"
+    return f"media-source://media_source/local/{prefix}/{name}"
+
+
+def _content_type(path: pathlib.Path) -> str:
+    return mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+
+
+async def api_health(_request: web.Request) -> web.Response:
+    return web.Response(text="ok\n", content_type="text/plain")
+
+
+DRY_RUN_ENTITY = "input_boolean.work_forward_dry_run"
+PIPELINE_ENTITY = "sensor.voicemail_pipeline"
+# Phone-agent email + push have their own switch, separate from work_forward,
+# so making these notices live never makes the work-forward pipeline live.
+NOTIFY_DRY_RUN_ENTITY = "input_boolean.callcatch_notify_dry_run"
+
+
+async def dry_run_status(app: web.Application) -> dict:
+    """Read-only view of the house dry_run controls. Never writes anything.
+
+    blueprint_default_input is a hard-coded constant: the blueprint's dry_run
+    input default. It is not read from any live automation.
+    """
+    out = {"work_forward_dry_run": "unknown", "push_owner": "unknown", "blueprint_default_input": "on"}
+    session = _box(app).get("session")
+    if not _in_ha() or session is None:
+        return out
+    hdr = {"Authorization": f"Bearer {_supervisor_token()}"}
+    for entity_id in (DRY_RUN_ENTITY, PIPELINE_ENTITY):
+        try:
+            async with session.get(
+                f"http://supervisor/core/api/states/{entity_id}", headers=hdr, timeout=ClientTimeout(total=5)
+            ) as resp:
+                if resp.status != 200:
+                    continue
+                body = await resp.json()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("dry_run status %s error: %s", entity_id, type(exc).__name__)
+            continue
+        if entity_id == DRY_RUN_ENTITY:
+            state = str(body.get("state", "")).lower()
+            out["work_forward_dry_run"] = state if state in ("on", "off") else "unknown"
+        else:
+            owner = (body.get("attributes") or {}).get("push_owner")
+            out["push_owner"] = str(owner) if owner in ("pyscript", "blueprint") else "unknown"
+    return out
+
+
+async def api_diag(request: web.Request) -> web.Response:
+    denied = deny_sensitive_read(request)
+    if denied:
+        return denied
+    tok = _supervisor_token()
+    box = _box(request.app)
+    migration = box.get("migration") or {}
+    queue = box.get("drive_queue")
+    return web.json_response(
+        {
+            "ok": True,
+            "v": VERSION,
+            "in_ha": bool(tok),
+            "token_present": bool(tok),
+            "mock": MOCK and not bool(tok),
+            "sensor": SENSOR,
+            "media_player": MEDIA_PLAYER,
+            "ingress_ip": SUPERVISOR_INGRESS_IP,
+            "mutation_trust": "ingress-user",
+            "legacy_pyscript": legacy_enabled(),
+            "storage_backend": storage_backend(),
+            "keep_local_copy": keep_local_copy(),
+            "ingest_configured": bool(INGEST_TOKEN),
+            "trust_configured": bool(VOICE_TRUST_BASE and VOICE_TRUST_TOKEN),
+            "contacts": ensure_contacts(request.app).snapshot(),
+            "drive_configured": drive_ready(),
+            "audio_root": str(audio_root()),
+            "queue_depth": len(queue.jobs()) if queue is not None else 0,
+            "migration": migration.get("status"),
+            "import_from_share": SHARE_IMPORT.get("status") or "not_run",
+            "import_marker": (data_dir() / share_import.MARKER_NAME).exists(),
+            "dry_run": await dry_run_status(request.app),
+            "agent": agent_diag(request.app),
+            "sender_domain": sender_domain_view(request.app),
+        }
+    )
+
+
+async def api_voicemails(request: web.Request) -> web.Response:
+    denied = deny_sensitive_read(request)
+    if denied:
+        return denied
+    if legacy_enabled():
+        session: ClientSession = _box(request.app)["session"]
+        state = await ha_get_state(session, SENSOR)
+        if not state:
+            return web.json_response(
+                {"ok": False, "error": "sensor-unavailable", "count": 0, "voicemails": []},
+                status=502,
+            )
+        attrs = state.get("attributes") or {}
+        raw_list = attrs.get("voicemails") or []
+        full = read_store_rows()
+        merged = [merge_store_row(x, full) for x in raw_list if isinstance(x, dict)]
+        items = [normalize_item(x) for x in merged]
+        return web.json_response(
+            {
+                "ok": True,
+                "v": VERSION,
+                "mock": MOCK and not _in_ha(),
+                "legacy_pyscript": True,
+                "rows_from": "store" if full is not None else "sensor",
+                "count": len(items),
+                "state": state.get("state"),
+                "unheard": attrs.get("unheard"),
+                "sensor": SENSOR,
+                "media_player": MEDIA_PLAYER,
+                "voicemails": items,
+            }
+        )
+    store = ensure_runtime(request.app)
+    rows = store.list_items()
+    if not rows and MOCK and not _in_ha():
+        state = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        attrs = state.get("attributes") or {}
+        items = [normalize_item(x) for x in (attrs.get("voicemails") or []) if isinstance(x, dict)]
+        return web.json_response(
+            {
+                "ok": True,
+                "v": VERSION,
+                "mock": True,
+                "legacy_pyscript": False,
+                "count": len(items),
+                "state": state.get("state"),
+                "unheard": attrs.get("unheard"),
+                "sensor": SENSOR,
+                "media_player": MEDIA_PLAYER,
+                "voicemails": items,
+            }
+        )
+    items = [normalize_item(row) for row in rows]
+    unheard = sum(1 for row in items if not row.get("heard"))
+    return web.json_response(
+        {
+            "ok": True,
+            "v": VERSION,
+            "mock": False,
+            "legacy_pyscript": False,
+            "count": len(items),
+            "state": str(len(items)),
+            "unheard": unheard,
+            "sensor": SENSOR,
+            "media_player": MEDIA_PLAYER,
+            "voicemails": items,
+        }
+    )
+
+
+async def _after_change(app: web.Application) -> bool:
+    box = _box(app)
+    box["sensor_dirty"] = True
+    if box.get("session") is None:
+        return False
+    ok = await publish_now(app)
+    if ok:
+        box["sensor_dirty"] = False
+    return ok
+
+
+async def api_clear_one(request: web.Request) -> web.Response:
+    denied = deny_mutation(request)
+    if denied:
+        return denied
+    body = await request.json()
+    vid = (body.get("voicemail_id") or body.get("message_id") or "").strip()
+    if not vid:
+        return web.json_response({"ok": False, "error": "voicemail_id required"}, status=400)
+    if legacy_enabled():
+        status, resp = await ha_call_service(
+            _box(request.app)["session"],
+            "pyscript",
+            "inbound_voicemail_clear_one",
+            {"voicemail_id": vid},
+        )
+        return web.json_response(
+            {"ok": status < 300, "status": status, "result": resp},
+            status=status if status >= 400 else 200,
+        )
+    store = ensure_runtime(request.app)
+    removed = store.clear_one(vid)
+    if removed is None:
+        return web.json_response({"ok": False, "error": "not-found"}, status=404)
+    if removed.get("recording_name") or removed.get("agent_ref"):
+        cap = ensure_capture(request.app)
+        cap.unlink(str(removed.get("recording_name") or ""))
+        cap.redact(ref=str(removed.get("agent_ref") or ""), filename=str(removed.get("recording_name") or ""))
+    queue = _box(request.app).get("drive_queue")
+    if queue is not None:
+        queue.enqueue_delete(removed)
+    await _after_change(request.app)
+    return web.json_response({"ok": True, "voicemail_id": vid})
+
+
+async def api_clear_all(request: web.Request) -> web.Response:
+    denied = deny_mutation(request)
+    if denied:
+        return denied
+    if legacy_enabled():
+        status, resp = await ha_call_service(
+            _box(request.app)["session"], "pyscript", "inbound_voicemail_clear", {}
+        )
+        return web.json_response(
+            {"ok": status < 300, "status": status, "result": resp},
+            status=status if status >= 400 else 200,
+        )
+    store = ensure_runtime(request.app)
+    removed = store.clear_all()
+    cap = ensure_capture(request.app)
+    for item in removed:
+        if item.get("recording_name") or item.get("agent_ref"):
+            cap.unlink(str(item.get("recording_name") or ""))
+            cap.redact(ref=str(item.get("agent_ref") or ""), filename=str(item.get("recording_name") or ""))
+    queue = _box(request.app).get("drive_queue")
+    if queue is not None:
+        for item in removed:
+            queue.enqueue_delete(item)
+    await _after_change(request.app)
+    return web.json_response({"ok": True, "cleared": len(removed)})
+
+
+async def api_mark_heard(request: web.Request) -> web.Response:
+    denied = deny_mutation(request)
+    if denied:
+        return denied
+    body = await request.json()
+    data = {}
+    if body.get("short_id"):
+        data["short_id"] = body["short_id"]
+    if body.get("voicemail_id"):
+        data["voicemail_id"] = body["voicemail_id"]
+    if not data:
+        return web.json_response({"ok": False, "error": "id required"}, status=400)
+    if legacy_enabled():
+        status, resp = await ha_call_service(
+            _box(request.app)["session"], "pyscript", "inbound_voicemail_mark_heard", data
+        )
+        return web.json_response(
+            {"ok": status < 300, "status": status, "result": resp},
+            status=status if status >= 400 else 200,
+        )
+    store = ensure_runtime(request.app)
+    found = store.mark_heard(
+        voicemail_id=str(data.get("voicemail_id") or ""),
+        short_id=str(data.get("short_id") or ""),
+    )
+    if not found:
+        return web.json_response({"ok": False, "error": "not-found"}, status=404)
+    await _after_change(request.app)
+    return web.json_response({"ok": True})
+
+
+def _callback_id(body: dict) -> str:
+    return str(body.get("voicemail_id") or body.get("message_id") or "").strip()[:80]
+
+
+async def api_request_callback(request: web.Request) -> web.Response:
+    """Queue a callback request. Records pending state and fires an HA event.
+
+    Does not dial. A second request while pending returns the current row.
+    ``dry_run`` in the body is ignored: the request is still recorded, and
+    this route still does not place a call.
+    """
+    denied = deny_mutation(request)
+    if denied:
+        return denied
+    if legacy_enabled():
+        return web.json_response({"ok": False, "error": "legacy-unsupported"}, status=409)
+    body = await _trust_json(request)
+    if body is None:
+        return web.json_response({"ok": False, "error": "bad-request"}, status=400)
+    vid = _callback_id(body)
+    if not vid:
+        return web.json_response({"ok": False, "error": "voicemail_id required"}, status=400)
+    store = ensure_runtime(request.app)
+    result = store.request_callback(vid)
+    if result is None:
+        _log_safe(f"callback request id={vid} missing")
+        return web.json_response({"ok": False, "error": "not-found"}, status=404)
+    item = result["item"]
+    created = bool(result["created"])
+    _log_safe(
+        f"callback request id={vid} from={item.get('caller') or item.get('caller_pretty') or ''} "
+        f"{'pending' if created else 'idempotent'}"
+    )
+    event_fired = False
+    if created:
+        payload = callback_event_data(item, str(item.get("callback_requested_at") or ""))
+        status, _body = await ha_fire_event(_box(request.app).get("session"), CALLBACK_EVENT, payload)
+        event_fired = 200 <= status < 300
+        await _after_change(request.app)
+    return web.json_response(
+        {
+            "ok": True,
+            "voicemail_id": vid,
+            "idempotent": not created,
+            "event": CALLBACK_EVENT if event_fired else "",
+            "event_fired": event_fired,
+            "followup_state": inbox_store.effective_followup(item),
+            **callback_view(item),
+        }
+    )
+
+
+async def api_callback_status(request: web.Request) -> web.Response:
+    """Set returned, failed, or cancelled after a human-approved call, or for a dry run.
+
+    Does not dial. Pending is set only by request_callback.
+    """
+    denied = deny_mutation(request)
+    if denied:
+        return denied
+    if legacy_enabled():
+        return web.json_response({"ok": False, "error": "legacy-unsupported"}, status=409)
+    body = await _trust_json(request)
+    if body is None:
+        return web.json_response({"ok": False, "error": "bad-request"}, status=400)
+    vid = _callback_id(body)
+    if not vid:
+        return web.json_response({"ok": False, "error": "voicemail_id required"}, status=400)
+    status_name = str(body.get("status") or "").strip().lower()
+    if status_name not in inbox_store.CALLBACK_TERMINAL:
+        return web.json_response({"ok": False, "error": "bad-status"}, status=400)
+    note = re.sub(r"\s+", " ", call_summary.plain_text(body.get("note") or "")).strip()[:160]
+    store = ensure_runtime(request.app)
+    result = store.set_callback_status(vid, status_name, note)
+    if result is None:
+        _log_safe(f"callback status id={vid} missing")
+        return web.json_response({"ok": False, "error": "not-found"}, status=404)
+    if result.get("error"):
+        code = str(result["error"])
+        return web.json_response(
+            {"ok": False, "error": code, "voicemail_id": vid, **callback_view(result.get("item") or {})},
+            status=400 if code == "bad-status" else 409,
+        )
+    item = result["item"]
+    changed = bool(result.get("changed"))
+    _log_safe(
+        f"callback status id={vid} from={item.get('caller') or ''} status={status_name} "
+        f"changed={'yes' if changed else 'no'}"
+    )
+    if changed:
+        await _after_change(request.app)
+    return web.json_response(
+        {
+            "ok": True,
+            "voicemail_id": vid,
+            "idempotent": not changed,
+            "followup_state": inbox_store.effective_followup(item),
+            **callback_view(item),
+        }
+    )
+
+
+def _followup_body(item: dict, *, idempotent: bool, event_fired: bool) -> dict:
+    state = inbox_store.effective_followup(item)
+    note = re.sub(r"\s+", " ", call_summary.plain_text(item.get("outcome_note") or "")).strip()[:280]
+    actor = str(item.get("last_actor") or "")
+    return {
+        "ok": True,
+        "voicemail_id": str(item.get("voicemail_id") or ""),
+        "idempotent": idempotent,
+        "event_fired": event_fired,
+        "followup_state": state,
+        "followup_due": str(item.get("followup_due") or "") if state == "snoozed" else "",
+        "draft_id": str(item.get("draft_id") or ""),
+        "call_ref": str(item.get("call_ref") or ""),
+        "outcome_note": note,
+        "last_actor": actor if actor in inbox_store.FOLLOWUP_ACTORS else "",
+        "history": inbox_store.masked_history(item),
+        **callback_view(item),
+    }
+
+
+async def api_followup(request: web.Request) -> web.Response:
+    """Allowlisted follow-up transition. Admin ingress only. Does not dial or send.
+
+    Body: ``{"id"|"voicemail_id", "state", "snooze_until"?}``. Optional
+    ``actor`` (bryson|agent), ``number``, ``purpose``, ``outcome_note``,
+    ``call_ref``. URLs and scripts are rejected.
+    """
+    denied = deny_mutation(request)
+    if denied:
+        return denied
+    if legacy_enabled():
+        return web.json_response({"ok": False, "error": "legacy-unsupported"}, status=409)
+    body = await _trust_json(request)
+    if body is None:
+        return web.json_response({"ok": False, "error": "bad-request"}, status=400)
+    for value in body.values():
+        if isinstance(value, str) and inbox_store._UNSAFE_TEXT.search(value):
+            return web.json_response({"ok": False, "error": "bad-field"}, status=400)
+    vid = str(body.get("id") or body.get("voicemail_id") or "").strip()[:80]
+    if not vid:
+        return web.json_response({"ok": False, "error": "voicemail_id required"}, status=400)
+    state = str(body.get("state") or "").strip().lower()
+    actor = str(body.get("actor") or "bryson").strip().lower()
+    store = ensure_runtime(request.app)
+    result = store.transition_followup(
+        vid,
+        state,
+        snooze_until=str(body.get("snooze_until") or "").strip(),
+        actor=actor,
+        number=str(body.get("number") or ""),
+        purpose=str(body.get("purpose") or ""),
+        outcome_note=re.sub(r"\s+", " ", call_summary.plain_text(body.get("outcome_note") or "")).strip()[:280],
+        call_ref=str(body.get("call_ref") or "").strip(),
+        draft_id=str(body.get("draft_id") or "").strip(),
+    )
+    if result is None:
+        return web.json_response({"ok": False, "error": "not-found"}, status=404)
+    if result.get("error"):
+        code = str(result["error"])
+        status = 400 if code.startswith("bad-") else 409
+        return web.json_response(
+            {"ok": False, "error": code, "voicemail_id": vid, **callback_view(result.get("item") or {})},
+            status=status,
+        )
+    item = result["item"]
+    event_fired = False
+    if result.get("fire_event"):
+        payload = callback_event_data(item, str(item.get("callback_requested_at") or ""))
+        status, _body = await ha_fire_event(_box(request.app).get("session"), CALLBACK_EVENT, payload)
+        event_fired = 200 <= status < 300
+    if result.get("changed"):
+        await _after_change(request.app)
+    _log_safe(
+        f"followup id={vid} from={item.get('caller') or ''} state={item.get('followup_state') or ''} "
+        f"changed={'yes' if result.get('changed') else 'no'}"
+    )
+    return web.json_response(_followup_body(item, idempotent=not result.get("changed"), event_fired=event_fired))
+
+
+async def api_callback_requests(request: web.Request) -> web.Response:
+    """GET queued and pending callbacks. Metadata only: no transcript, no full number.
+
+    Same read gate as the inbox. This route does not dial, send, or change state.
+    POST /api/callback_status stays the only callback_status route.
+    """
+    denied = deny_sensitive_read(request)
+    if denied:
+        return denied
+    if legacy_enabled():
+        return web.json_response({"ok": False, "error": "legacy-unsupported", "count": 0, "callbacks": []}, status=409)
+    store = ensure_runtime(request.app)
+    rows = [inbox_store.callback_queue_row(item) for item in store.list_items() if inbox_store.in_callback_queue(item)]
+    return web.json_response(
+        {
+            "ok": True,
+            "v": VERSION,
+            "count": len(rows),
+            "quiet": call_summary.quiet_status(),
+            "callbacks": rows,
+        }
+    )
+
+
+async def api_play(request: web.Request) -> web.Response:
+    denied = deny_mutation(request)
+    if denied:
+        return denied
+    body = await request.json()
+    call_id = inbox_store.safe_id(body.get("call_id") or "")
+    if not call_id:
+        return web.json_response({"ok": False, "error": "call_id required"}, status=400)
+    if "media_player" in body and str(body.get("media_player") or "").strip() not in ("", MEDIA_PLAYER):
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "media_player-not-overridable",
+                "detail": "player is fixed in add-on options",
+            },
+            status=400,
+        )
+    if not MEDIA_PLAYER:
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "media_player-not-configured",
+                "detail": "set media_player to play on a speaker; the in-app player does not need one",
+            },
+            status=400,
+        )
+    if legacy_enabled():
+        ext = "mp3"
+        found = audio_file_for(call_id)
+        if found:
+            ext = found.suffix.lstrip(".")
+        status, resp = await ha_call_service(
+            _box(request.app)["session"],
+            "script",
+            "voicemail_play_audio",
+            {"call_id": call_id, "media_player": MEDIA_PLAYER, "ext": ext},
+        )
+        return web.json_response(
+            {"ok": status < 300, "status": status, "result": resp, "ext": ext},
+            status=status if status >= 400 else 200,
+        )
+    store = ensure_runtime(request.app)
+    item = store.find_by_call(call_id)
+    content_id = media_source_for(item)
+    if not content_id:
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "speaker-needs-local-media",
+                "detail": "in-app playback streams through CallCatch; a speaker needs the file under Media",
+            },
+            status=409,
+        )
+    ext = str((item or {}).get("audio_ext") or "wav")
+    mime = {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4", "ogg": "audio/ogg"}.get(ext, "audio/wav")
+    status, resp = await ha_call_service(
+        _box(request.app)["session"],
+        "media_player",
+        "play_media",
+        {
+            "entity_id": MEDIA_PLAYER,
+            "media_content_id": content_id,
+            "media_content_type": mime,
+        },
+    )
+    return web.json_response(
+        {"ok": status < 300, "status": status, "result": resp, "ext": ext},
+        status=status if status >= 400 else 200,
+    )
+
+
+async def api_audio(request: web.Request) -> web.Response:
+    denied = deny_sensitive_read(request)
+    if denied:
+        return denied
+    call_id = inbox_store.safe_id(request.match_info.get("call_id", ""))
+    if not call_id:
+        return web.Response(status=404, text="audio not found")
+    if not legacy_enabled():
+        store = ensure_runtime(request.app)
+        item = store.find_by_call(call_id)
+        if item:
+            path = store.audio_file(item)
+            if path is None and item.get("recording_name"):
+                path = ensure_capture(request.app)._safe_file(str(item.get("recording_name") or ""))
+                if path is not None and not path.is_file():
+                    path = None
+            if path is not None:
+                return web.FileResponse(
+                    path,
+                    headers={"Content-Type": _content_type(path), "Cache-Control": "private, no-store"},
+                )
+            file_id = str(item.get("drive_audio_id") or "")
+            client = _box(request.app).get("drive_client")
+            if file_id and client is not None:
+                try:
+                    data = await client.download(file_id)
+                except drive_backend.DriveError:
+                    return web.Response(status=502, text="audio unavailable")
+                ext = str(item.get("audio_ext") or "wav")
+                mime = {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4", "ogg": "audio/ogg"}.get(
+                    ext, "application/octet-stream"
+                )
+                return web.Response(
+                    body=data,
+                    content_type=mime,
+                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+                )
+    path = audio_file_for(call_id)
+    if path is None:
+        return web.Response(status=404, text="audio not found")
+    return web.FileResponse(
+        path,
+        headers={"Content-Type": _content_type(path), "Cache-Control": "private, no-store"},
+    )
+
+
+async def _read_ingest(request: web.Request) -> tuple[dict, bytes, str]:
+    ctype = (request.content_type or "").lower()
+    if ctype == "application/json":
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("bad-payload")
+        audio = inbox_store.decode_audio_b64(body.get("audio_base64"), AUDIO_LIMIT)
+        hinted = str(body.get("audio_ext") or "")
+        return body, audio, hinted
+    if ctype.startswith("multipart/"):
+        reader = await request.multipart()
+        body: dict = {}
+        audio = b""
+        hinted = ""
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name in ("metadata", "json"):
+                parsed = json.loads(await part.read())
+                if not isinstance(parsed, dict):
+                    raise ValueError("bad-payload")
+                body = parsed
+            elif part.name == "audio":
+                audio = await part.read()
+                if len(audio) > AUDIO_LIMIT:
+                    raise ValueError("audio-too-large")
+                hinted = pathlib.Path(part.filename or "").suffix
+        return body, audio, hinted
+    raise ValueError("unsupported-type")
+
+
+async def api_ingest(request: web.Request) -> web.Response:
+    """Bearer-authenticated inbox write for CallCatch Voice on the add-on network.
+
+    The Authorization bearer is checked before the body is read. A JSON token
+    field is not a credential. Parse failures are a generic 400.
+    """
+    denied = deny_client(request)
+    if denied:
+        return denied
+    if not INGEST_TOKEN:
+        return web.json_response({"ok": False, "error": "ingest-disabled"}, status=503)
+    if not token_ok(bearer_header(request), INGEST_TOKEN):
+        log.warning("ingest unauthorized")
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    try:
+        body, audio, hinted = await _read_ingest(request)
+        item = inbox_store.item_from_payload(body)
+    except Exception:
+        log.warning("ingest rejected")
+        return web.json_response({"ok": False, "error": "bad-request"}, status=400)
+    if not audio:
+        mirrored = legacy_import.read_mirrored_audio(item, mirror_dirs())
+        if mirrored:
+            audio = mirrored
+            hinted = "wav"
+    ext = inbox_store.guess_ext(audio, hinted) if audio else "wav"
+    store = ensure_runtime(request.app)
+    queue = _box(request.app).get("drive_queue")
+    item["source"] = "ingest"
+    item["drive_status"] = "pending" if queue is not None else "local"
+    saved = store.upsert(item, audio=audio or None, ext=ext, preserve_heard=True)
+    if queue is not None:
+        queue.enqueue_upload(saved["voicemail_id"])
+    await _after_change(request.app)
+    log.info(
+        "ingest id=%s audio=%s",
+        saved.get("voicemail_id"),
+        "yes" if saved.get("has_audio") else "no",
+    )
+    return web.json_response(
+        {
+            "ok": True,
+            "voicemail_id": saved.get("voicemail_id"),
+            "call_id": saved.get("call_id"),
+            "has_audio": bool(saved.get("has_audio")),
+        }
+    )
+
+
+# --------------------------------------------------------------------------
+# HA event bus: notification buttons fire `callcatch_command`.
+# mark_heard and request_callback are accepted. request_callback queues only.
+# CallCatch listens on the Supervisor Core websocket with SUPERVISOR_TOKEN.
+# No other add-on calls this App, and no new port is opened.
+# --------------------------------------------------------------------------
+
+COMMAND_EVENT = "callcatch_command"
+CORE_WS_URL = os.environ.get("VM_CORE_WS", "ws://supervisor/core/websocket")
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+async def handle_command(app: web.Application, data: Any) -> dict:
+    """Apply one callcatch_command. mark_heard and request_callback only.
+
+    request_callback records a pending queue row and fires the masked
+    callcatch_callback_requested event. It does not dial.
+    """
+    if not isinstance(data, dict) or data.get("cmd") not in ("mark_heard", "request_callback"):
+        return {"ok": False, "error": "unknown-cmd"}
+    cmd = str(data.get("cmd"))
+    vid = inbox_store.safe_id(data.get("voicemail_id") or "")
+    if not vid:
+        return {"ok": False, "error": "voicemail_id required"}
+    if _truthy(data.get("dry_run")):
+        log.info("command dry_run %s (no change)", cmd)
+        return {"ok": True, "dry_run": True}
+    if cmd == "mark_heard":
+        if legacy_enabled():
+            status, _ = await ha_call_service(
+                _box(app)["session"], "pyscript", "inbound_voicemail_mark_heard", {"voicemail_id": vid}
+            )
+            return {"ok": status < 300, "status": status}
+        store = ensure_runtime(app)
+        if not store.mark_heard(voicemail_id=vid):
+            return {"ok": False, "error": "not-found"}
+        await _after_change(app)
+        return {"ok": True}
+    if legacy_enabled():
+        return {"ok": False, "error": "legacy-unsupported"}
+    store = ensure_runtime(app)
+    result = store.request_callback(vid)
+    if result is None:
+        return {"ok": False, "error": "not-found"}
+    event_fired = False
+    if result["created"]:
+        item = result["item"]
+        payload = callback_event_data(item, str(item.get("callback_requested_at") or ""))
+        status, _body = await ha_fire_event(_box(app).get("session"), CALLBACK_EVENT, payload)
+        event_fired = 200 <= status < 300
+        await _after_change(app)
+    return {"ok": True, "idempotent": not result["created"], "event_fired": event_fired}
+
+
+async def command_listener_once(app: web.Application, url: str, token: str) -> None:
+    session: ClientSession = _box(app)["session"]
+    async with session.ws_connect(url, heartbeat=30) as ws:
+        first = await ws.receive_json()
+        if first.get("type") != "auth_required":
+            raise RuntimeError("unexpected-hello")
+        await ws.send_json({"type": "auth", "access_token": token})
+        auth = await ws.receive_json()
+        if auth.get("type") != "auth_ok":
+            raise RuntimeError("auth-failed")
+        await ws.send_json({"id": 1, "type": "subscribe_events", "event_type": COMMAND_EVENT})
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                break
+            try:
+                frame = json.loads(msg.data)
+            except ValueError:
+                continue
+            if frame.get("type") != "event":
+                continue
+            event = frame.get("event") or {}
+            result = await handle_command(app, event.get("data"))
+            log.info("command %s ok=%s", (event.get("data") or {}).get("cmd"), result.get("ok"))
+
+
+async def command_listener(app: web.Application) -> None:
+    delay = 5
+    while True:
+        try:
+            await command_listener_once(app, CORE_WS_URL, _supervisor_token())
+            delay = 5
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("command listener %s", type(exc).__name__)
+            delay = min(delay * 2, 300)
+        await asyncio.sleep(delay)
+
+
+def _trust_ready() -> bool:
+    return bool(VOICE_TRUST_BASE and VOICE_TRUST_TOKEN)
+
+
+async def _voice_trust(app: web.Application, method: str, path: str, body: dict | None = None) -> web.Response:
+    if not _trust_ready():
+        return web.json_response({"ok": False, "error": "trust-not-configured"}, status=503)
+    session: ClientSession | None = _box(app).get("session")
+    if session is None:
+        return web.json_response({"ok": False, "error": "not-ready"}, status=503)
+    headers = {"Authorization": f"Bearer {VOICE_TRUST_TOKEN}"}
+    try:
+        async with session.request(
+            method, VOICE_TRUST_BASE + path, json=body, headers=headers,
+            timeout=ClientTimeout(total=10), allow_redirects=False,
+        ) as resp:
+            try:
+                data = await resp.json(content_type=None)
+            except ValueError:
+                data = None
+            status = resp.status
+    except (ClientError, asyncio.TimeoutError) as exc:
+        log.warning("voice trust %s %s", path, type(exc).__name__)
+        return web.json_response({"ok": False, "error": "voice-unreachable"}, status=502)
+    if not isinstance(data, dict):
+        return web.json_response({"ok": False, "error": "voice-bad-response"}, status=502)
+    if status >= 400:
+        err = str(data.get("error") or "voice-error")[:40]
+        return web.json_response({"ok": False, "error": err}, status=status if status in (400, 403, 404) else 502)
+    return web.json_response(data)
+
+
+async def _trust_json(request: web.Request) -> dict | None:
+    try:
+        body = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return body if isinstance(body, dict) else None
+
+
+async def api_trust_get(request: web.Request) -> web.Response:
+    # Full numbers: the same gate as mutations (HA ingress session only).
+    denied = deny_mutation(request)
+    if denied:
+        return denied
+    return await _voice_trust(request.app, "GET", "/api/trust")
+
+
+async def api_trust_add(request: web.Request) -> web.Response:
+    denied = deny_mutation(request)
+    if denied:
+        return denied
+    body = await _trust_json(request)
+    if body is None or body.get("list") not in ("allow", "block") or not digits(body.get("number")):
+        return web.json_response({"ok": False, "error": "bad-request"}, status=400)
+    payload = {"list": body["list"], "number": str(body.get("number"))[:32], "note": str(body.get("note") or "")[:80]}
+    return await _voice_trust(request.app, "POST", "/api/trust/add", payload)
+
+
+async def api_trust_remove(request: web.Request) -> web.Response:
+    denied = deny_mutation(request)
+    if denied:
+        return denied
+    body = await _trust_json(request)
+    if body is None or body.get("list") not in ("allow", "block") or not digits(body.get("number")):
+        return web.json_response({"ok": False, "error": "bad-request"}, status=400)
+    payload = {"list": body["list"], "number": str(body.get("number"))[:32]}
+    return await _voice_trust(request.app, "POST", "/api/trust/remove", payload)
+
+
+# ---------------------------------------------------------------------------
+# 0.7.0 phone agent routes (CallCatch Line on the Supervisor network only)
+# ---------------------------------------------------------------------------
+AGENT_BODY_MAX = 96 * 1024
+_KEY_RE = re.compile(r"^[a-f0-9]{32,64}$")
+
+
+def ensure_agent(app: web.Application) -> tuple[agent_calls.AgentCalls, notify_outbox.Outbox]:
+    box = _box(app)
+    calls = box.get("agent_calls")
+    outbox = box.get("outbox")
+    if calls is None:
+        calls = agent_calls.AgentCalls(data_dir() / "agent_calls.json")
+        box["agent_calls"] = calls
+    if outbox is None:
+        outbox = notify_outbox.Outbox(data_dir() / "notify_outbox.json")
+        box["outbox"] = outbox
+    return calls, outbox
+
+
+def agent_diag(app: web.Application) -> dict:
+    calls, outbox = ensure_agent(app)
+    states: dict[str, int] = {}
+    for row in calls.all():
+        st = str(row.get("state") or "")
+        states[st] = states.get(st, 0) + 1
+    return {
+        "configured": bool(AGENT_TOKEN),
+        "calls": states,
+        "outbox": outbox.counts(),
+        "notices_expired": outbox.counts()["expired"],
+        "mail_backend": MAIL_BACKEND,
+        "mail_ready": mail_ready(),
+        "push_ready": bool(notify_send.NOTIFY_RE.fullmatch(PUSH_SERVICE or "")),
+        "hook_expected": HOOK_EXPECTED,
+        "inactivity_s": AGENT_INACTIVITY_S,
+        "timeout_notify_per_day": TIMEOUT_NOTIFY_PER_DAY,
+        "notify_dry_run_entity": NOTIFY_DRY_RUN_ENTITY,
+        "email_full_number": EMAIL_FULL_NUMBER,
+        "freebusy_calendars": len(FREEBUSY_CALENDARS),
+        "recordings": ensure_capture(app).counts(),
+        "telnyx_delete_remote": TELNYX_DELETE,
+        "stt_configured": bool(XAI_API_KEY),
+        "capture_on": CAPTURE_ON,
+        "telnyx_connections": len(TELNYX_CONNECTION_IDS),
+        "recordings_skipped": ensure_capture(app).skipped,
+    }
+
+
+def mail_ready() -> bool:
+    """AgentMail route with a Proton recipient and an allowlisted sender.
+
+    A filled-in inbox that is not on the sender allowlist is not ready.
+    """
+    if MAIL_BACKEND == "smtp":
+        return bool(MAIL_TO) and not SMTP.problem()
+    return (
+        MAIL_BACKEND == "agentmail"
+        and bool(MAIL_TO and AGENTMAIL_INBOX and AGENTMAIL_API_KEY)
+        and notify_send.sender_allowed(AGENTMAIL_INBOX)
+    )
+
+
+def sender_domain_view(app: web.Application) -> dict:
+    """Public domain-setup status for /api/diag. Never includes the API key."""
+    snap = _box(app).get("sender_domain_status")
+    if isinstance(snap, dict):
+        return sender_domain.sanitize(snap, AGENTMAIL_API_KEY)
+    if not SENDER_DOMAIN_SETUP:
+        return sender_domain.sanitize(sender_domain.status_off(), AGENTMAIL_API_KEY)
+    if not AGENTMAIL_API_KEY:
+        return sender_domain.sanitize(sender_domain.status_no_key(), "")
+    return sender_domain.sanitize(sender_domain.status_pending(), AGENTMAIL_API_KEY)
+
+
+def _log_sender_domain(snap: dict) -> None:
+    log.info(
+        "sender-domain state=%s domain_status=%s inbox=%s code=%s records=%s",
+        snap.get("state"), snap.get("domain_status"), snap.get("inbox"), snap.get("code"),
+        len(snap.get("records") or []),
+    )
+    for rec in snap.get("records") or []:
+        log.info(
+            "sender-domain record type=%s name=%s priority=%s status=%s",
+            rec.get("type"), rec.get("name"), rec.get("priority"), rec.get("status"),
+        )
+
+
+async def sender_domain_loop(app: web.Application) -> None:
+    """Retry until the pinned inbox exists. Each pass is safe to run again."""
+    delay = 30
+    try:
+        while True:
+            if not AGENTMAIL_API_KEY:
+                snap = sender_domain.sanitize(sender_domain.status_no_key(), "")
+                _box(app)["sender_domain_status"] = snap
+                log.warning("sender-domain setup skipped: agentmail_api_key is blank")
+                return
+            session = _box(app).get("session")
+            if session is None:
+                log.warning("sender-domain setup skipped: no-session")
+                return
+            try:
+                raw = await sender_domain.ensure_sender_domain(session, AGENTMAIL_API_KEY)
+            except Exception as exc:  # noqa: BLE001 - type name only; the message can echo the key
+                log.warning("sender-domain %s", type(exc).__name__)
+                raw = sender_domain.status_error(type(exc).__name__.lower())
+            snap = sender_domain.sanitize(raw, AGENTMAIL_API_KEY)
+            _box(app)["sender_domain_status"] = snap
+            _log_sender_domain(snap)
+            if snap.get("state") == "ready":
+                return
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 900)
+    except asyncio.CancelledError:
+        return
+
+
+def build_senders(app: web.Application) -> dict:
+    def session():
+        return _box(app).get("session")
+
+    senders: dict = {}
+    if mail_ready() and MAIL_BACKEND == "smtp":
+        # Proton only.  The GDIT work copy is not offered on this route.
+        senders["email"] = smtp_send.smtp_sender(SMTP, MAIL_TO)
+    elif mail_ready():
         senders["email"] = notify_send.agentmail_sender(session, AGENTMAIL_INBOX, AGENTMAIL_API_KEY, MAIL_TO)
         if GDIT_WORK_COPY:
             async def presence_check():
