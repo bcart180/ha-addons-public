@@ -20,8 +20,6 @@
   let toastUndo = null;
   const viewNumbers = $("view-numbers");
 
-  const phoneRe = /(?<!\d)(\+?1?[\s\-.]?\(?\d{3}\)?[\s\-.]?\d{3}[\s\-.]?\d{4})(?!\d)/g;
-
   function esc(s) {
     return String(s || "")
       .replace(/&/g, "&amp;")
@@ -30,13 +28,143 @@
       .replace(/"/g, "&quot;");
   }
 
-  function linkPhones(text) {
-    return esc(text).replace(phoneRe, (m) => {
-      const d = m.replace(/\D/g, "");
-      const tel = d.length === 10 ? "1" + d : d;
-      if (tel.length < 11) return esc(m);
-      return `<a href="tel:+${tel}">${esc(m)}</a>`;
+  // US phone display (0.8.13). Every NANP number shows as (XXX) XXX-XXXX and links to
+  // tel:+1XXXXXXXXXX. Two shapes only, so dates, times and reference IDs are never touched:
+  // A = written (443-421-5993, +1 443 421 5993, (443) 421-5993, 4434215993),
+  // B = spoken one digit at a time (4 4 3 4 2 1 5 9 9 3). Stored text is never changed.
+  const PHONE_RE = /(?<![\w\-\/.])(?:(?:\+?1[ .\-]?)?(?:\(\d{3}\)[ .\-]?|\d{3}[ .\-]?)\d{3}[ .\-]?\d{4}|(?:1[ ,.\-]+)?\d(?:[ ,.\-]+\d){9})(?!\w|[\-.:\/]\d)/g;
+  const NANP_RE = /^[2-9]\d{2}[2-9]\d{2}\d{4}$/;
+  const SPEAKER_RE = /^[ \t]*(caller|assistant)[ \t]*:[ \t]*(.*)$/i;
+  const META_RE = /^[ \t]*(duration|when|call id|source):/i;
+  const NUMBER_ONLY_RE = /^[+()\d\s.\-•*·]*$/;
+
+  // [{ text }] and [{ text, digits }] segments; digits is 10 NANP digits for a phone.
+  function phoneSegments(text) {
+    const src = String(text == null ? "" : text);
+    const out = [];
+    let last = 0;
+    for (const m of src.matchAll(PHONE_RE)) {
+      let d = m[0].replace(/\D/g, "");
+      if (d.length === 11 && d[0] === "1") d = d.slice(1);
+      if (!NANP_RE.test(d)) continue;
+      if (m.index > last) out.push({ text: src.slice(last, m.index) });
+      out.push({ text: m[0], digits: d });
+      last = m.index + m[0].length;
+    }
+    if (last < src.length) out.push({ text: src.slice(last) });
+    return out;
+  }
+
+  function prettyUs(d) {
+    return "(" + d.slice(0, 3) + ") " + d.slice(3, 6) + "-" + d.slice(6);
+  }
+
+  // Plain text with every US number in (XXX) XXX-XXXX. No markup.
+  function formatPhones(text) {
+    return phoneSegments(text).map((s) => (s.digits ? prettyUs(s.digits) : s.text)).join("");
+  }
+
+  // DOM only: text nodes and validated digit-only tel: links. Never innerHTML.
+  function appendPhoneText(parent, text) {
+    phoneSegments(text).forEach((s) => {
+      if (s.digits) {
+        const a = document.createElement("a");
+        a.href = "tel:+1" + s.digits;
+        a.textContent = prettyUs(s.digits);
+        parent.appendChild(a);
+      } else if (s.text) {
+        parent.appendChild(document.createTextNode(s.text));
+      }
     });
+  }
+
+  // quote.used lets the first matching turn win, so one Heard tap marks one place.
+  function appendRich(parent, text, quote) {
+    const q = quote && !quote.used ? String(quote.text || "") : "";
+    const at = q ? String(text).indexOf(q) : -1;
+    if (at < 0) { appendPhoneText(parent, text); return; }
+    quote.used = true;
+    appendPhoneText(parent, String(text).slice(0, at));
+    const mark = document.createElement("mark");
+    mark.className = "heard-mark";
+    appendPhoneText(mark, q);
+    parent.appendChild(mark);
+    appendPhoneText(parent, String(text).slice(at + q.length));
+  }
+
+  // Split polished transcript text into { summary, meta[], turns[{ role, text }] }.
+  // role: caller | assistant | note (text with no speaker label).
+  function parseTranscript(text) {
+    const lines = String(text == null ? "" : text).split(/\r?\n/);
+    const out = { summary: "", meta: [], turns: [] };
+    let mode = "none";
+    let turn = null;
+    const flushTurn = () => { if (turn) turn.text = turn.text.replace(/\s+$/, ""); };
+    for (const line of lines) {
+      if (mode !== "turn" && /^[ \t]*transcript:?[ \t]*$/i.test(line)) { mode = "none"; continue; }
+      const sp = SPEAKER_RE.exec(line);
+      if (sp && !(mode !== "turn" && NUMBER_ONLY_RE.test(sp[2]) && sp[1].toLowerCase() === "caller")) {
+        flushTurn();
+        turn = { role: sp[1].toLowerCase(), text: sp[2] };
+        out.turns.push(turn);
+        mode = "turn";
+        continue;
+      }
+      if (sp) { if (sp[2].trim()) out.meta.push("Caller: " + sp[2].trim()); continue; }
+      const sm = /^[ \t]*summary:[ \t]*(.*)$/i.exec(line);
+      if (sm && mode !== "turn") { out.summary = sm[1]; mode = "summary"; continue; }
+      if (mode !== "turn" && META_RE.test(line)) { out.meta.push(line.trim()); if (mode === "summary") mode = "none"; continue; }
+      if (mode === "summary") {
+        if (line.trim()) out.summary += (out.summary ? "\n" : "") + line.trim();
+        continue;
+      }
+      if (mode === "turn") { turn.text += "\n" + line; continue; }
+      if (!line.trim()) continue;
+      flushTurn();
+      turn = { role: "note", text: line };
+      out.turns.push(turn);
+      mode = "turn";
+    }
+    flushTurn();
+    out.summary = out.summary.trim();
+    return out;
+  }
+
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  // Summary card, then one block per speaker turn. quoteText marks a "Heard" quote.
+  function renderTranscript(container, plain, quoteText) {
+    const parsed = parseTranscript(plain);
+    const quote = quoteText ? { text: String(quoteText), used: false } : null;
+    while (container.firstChild) container.removeChild(container.firstChild);
+    if (parsed.summary) {
+      const card = el("section", "t-summary");
+      card.appendChild(el("span", "t-pill", "Summary"));
+      const body = el("div", "t-summary-body");
+      appendRich(body, parsed.summary, quote);
+      card.appendChild(body);
+      container.appendChild(card);
+    }
+    if (parsed.meta.length) {
+      const meta = el("div", "t-meta");
+      parsed.meta.forEach((m) => meta.appendChild(el("span", "t-meta-item", formatPhones(m))));
+      container.appendChild(meta);
+    }
+    const list = el("div", "t-turns");
+    parsed.turns.forEach((t) => {
+      const block = el("div", "t-turn " + t.role);
+      if (t.role !== "note") block.appendChild(el("span", "t-who", t.role === "caller" ? "Caller" : "Assistant"));
+      const body = el("div", "t-text");
+      appendRich(body, t.text, quote);
+      block.appendChild(body);
+      list.appendChild(block);
+    });
+    container.appendChild(list);
   }
 
   // Display-only. Stored hangup text is left as-is; the share sheet still copies it.
@@ -157,12 +285,12 @@
     }
     rows.forEach((row) => {
       const li = document.createElement("li");
-      li.innerHTML = `<span>${esc(row.number)}${row.note ? ` <span class="dim tiny">${esc(row.note)}</span>` : ""}</span>
+      li.innerHTML = `<span>${esc(formatPhones(row.number))}${row.note ? ` <span class="dim tiny">${esc(row.note)}</span>` : ""}</span>
         <button type="button" class="linkish">Remove</button>`;
       li.querySelector("button").addEventListener("click", async () => {
         try {
           await trustRemove(listName, row.number);
-          showToast(`Removed ${row.number}`, async () => {
+          showToast(`Removed ${formatPhones(row.number)}`, async () => {
             await trustAdd(listName, row.number);
             await loadNumbers();
           });
@@ -252,14 +380,11 @@
   }
 
   function highlightQuote(quote) {
-    const el = $("d-transcript");
-    const needle = esc(String(quote || ""));
-    if (!needle || !el) return;
-    const base = el.dataset.plain || "";
-    const html = linkPhones(base);
-    if (!needle || html.indexOf(needle) < 0) return;
-    el.innerHTML = html.replace(needle, `<mark class="heard-mark">${needle}</mark>`);
-    const mark = el.querySelector("mark");
+    const box = $("d-transcript");
+    const text = String(quote || "");
+    if (!text || !box) return;
+    renderTranscript(box, box.dataset.plain || "", text);
+    const mark = box.querySelector("mark");
     if (mark && mark.scrollIntoView) mark.scrollIntoView({ block: "nearest" });
   }
 
@@ -273,11 +398,11 @@
     const pill = $("s-urgency");
     pill.textContent = u === "normal" ? "" : URGENCY_LABEL[u];
     pill.className = `urgency-pill ${u}${u === "normal" ? " hidden" : ""}`;
-    $("s-name").textContent = card.who || "";
+    $("s-name").textContent = formatPhones(card.who || "");
     $("s-name-from").textContent = card.who ? (card.who_provenance || "") : "";
-    $("s-reason").textContent = card.wants || "";
+    $("s-reason").textContent = formatPhones(card.wants || "");
     const cb = $("s-callback");
-    cb.textContent = card.callback ? (card.callback_display || card.callback) : "";
+    cb.textContent = card.callback ? formatPhones(card.callback_display || card.callback) : "";
     cb.classList.toggle("dim", !card.callback);
     const spokenPhone = $("s-callback-phone");
     const spoken = String(card.callback || "").replace(/\D/g, "");
@@ -293,12 +418,12 @@
       spokenPhone.classList.add("hidden");
       spokenPhone.removeAttribute("href");
     }
-    $("s-heard").textContent = card.heard_quote ? `“${card.heard_quote}”` : "";
+    $("s-heard").textContent = card.heard_quote ? `“${formatPhones(card.heard_quote)}”` : "";
     bindQuote($("s-name-quote"), quoteOf(card.who_quote));
     bindQuote($("s-reason-quote"), quoteOf(card.wants_quote));
     bindQuote($("s-callback-quote"), quoteOf(card.callback_quote));
     bindQuote($("s-heard-quote"), card.heard_quote || "");
-    $("s-note").textContent = card.medical ? "Check transcript" : (card.note || "");
+    $("s-note").textContent = card.medical ? "Check transcript" : formatPhones(card.note || "");
   }
 
   const FOLLOWUP_LABEL = {
@@ -372,8 +497,8 @@
         ? `<button type="button" class="cb-btn${v.callback_status === "pending" ? " pending" : ""}" title="Call back" aria-label="Call back">${phoneSvg()}</button>`
         : `<span></span>`;
       // 0.5.5: server-masked preview only; never the raw snippet (a number would show in full).
-      const preview = (v.summary && v.summary.reason) || previewText(v.preview || "") || "No transcript";
-      const title = (v.card && v.card.who) || v.caller_title;
+      const preview = formatPhones((v.summary && v.summary.reason) || previewText(v.preview || "") || "No transcript");
+      const title = formatPhones((v.card && v.card.who) || v.caller_title);
       const meta = [v.date_display, v.duration_sec ? fmt(v.duration_sec) : ""].filter(Boolean).map(esc).join(" · ");
       li.innerHTML = `
         ${left}
@@ -430,9 +555,9 @@
       row.classList.toggle("active", row.dataset.index === String(idx));
     });
 
-    $("d-when").textContent = `${v.caller_title === v.caller_pretty ? ((v.summary && v.summary.name) || "Unknown") : v.caller_title} — ${v.timestamp_display || v.date_display}`;
+    $("d-when").textContent = formatPhones(`${v.caller_title === v.caller_pretty ? ((v.summary && v.summary.name) || "Unknown") : v.caller_title} — ${v.timestamp_display || v.date_display}`);
     const num = $("d-number");
-    num.textContent = v.caller_pretty || v.caller_title;
+    num.textContent = formatPhones(v.caller_pretty || v.caller_title);
     const stirEl = $("d-stir");
     const stirText = stirLabel(v.stir);
     stirEl.textContent = stirText;
@@ -451,16 +576,16 @@
     const plain = polishTranscript(v.transcript || v.snippet || "No transcript");
     const transcriptEl = $("d-transcript");
     transcriptEl.dataset.plain = plain;
-    transcriptEl.innerHTML = linkPhones(plain);
+    renderTranscript(transcriptEl, plain, "");
     $("draft-sheet").classList.add("hidden");
 
     // Contacts suggest: pick first linked phone in transcript that differs from caller
-    const matches = [...String(v.transcript || "").matchAll(phoneRe)].map((m) => m[1]);
+    const matches = phoneSegments(v.transcript || "").filter((s) => s.digits).map((s) => s.digits);
     const suggest = $("suggest");
     if (matches.length) {
-      const pick = matches.find((m) => m.replace(/\D/g, "").slice(-10) !== String(v.caller_digits || "").slice(-10)) || matches[0];
+      const pick = matches.find((m) => m !== String(v.caller_digits || "").replace(/\D/g, "").slice(-10)) || matches[0];
       $("suggest-name").textContent = "Suggested";
-      $("suggest-num").textContent = pick;
+      $("suggest-num").textContent = prettyUs(pick);
       suggest.classList.remove("hidden");
     } else {
       suggest.classList.add("hidden");

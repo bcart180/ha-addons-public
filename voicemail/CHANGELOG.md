@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.13 — 2026-12-12
+
+- Transcripts are easier to read (Bryson, 2026-12-12).  A leading `Summary:` is its own card at the top with a SUMMARY pill.  Each `Caller:` and `Assistant:` turn is its own block with a speaker pill and 14 px between turns: Caller turns are brighter charcoal with a blue left edge and white text, Assistant turns are darker with softer text.  Header lines (Duration) sit above the conversation.  Display only; the stored transcript, the share sheet and emails are unchanged.
+- US phone numbers show as (XXX) XXX-XXXX everywhere in the panel: list rows, detail header, summary card, transcript, suggested contact, allow and block lists.  Written forms (443-421-5993, 443.421.5993, +14434215993, 1-443-421-5993, 4434215993) and numbers spoken a digit at a time (4 4 3 4 2 1 5 9 9 3) are recognised only when they are valid NANP numbers, so dates, times and reference IDs are left alone.  Each number is a tel:+1XXXXXXXXXX link of validated digits.
+- The transcript is built with createElement and text nodes only (no innerHTML), so a transcript or summary can never inject markup.
+- No server, option, schema or email change.
+
 ## 0.8.12 — 2026-12-11
 
 - No transcript, no message (Bryson, 2026-12-11): a recording with no caller speech (empty transcript, or only the assistant greeting on a dual-channel recording) is not stored in CallCatch, not published to Home Assistant, and sends no push or email.  The local audio and the job's transcript and caller are blanked at once, and the Telnyx copy goes to the same gated remote delete (only when the notify dry-run switch is explicitly off and telnyx_delete_remote is on).  A call where the agent took a message is kept.  A caller-id-only call that finalizes on timeout is also not stored or notified.
