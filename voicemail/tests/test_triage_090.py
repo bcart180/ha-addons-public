@@ -74,7 +74,8 @@ def test_sensor_state_counts():
 def test_no_caller_speech_row():
     assert inbox_store.no_caller_speech_row({"voicemail_id": "x", "transcript": "", "snippet": ""}) is True
     assert inbox_store.no_caller_speech_row({"voicemail_id": "x", "transcript": "  ", "has_audio": True}) is False
-    assert inbox_store.no_caller_speech_row({"voicemail_id": "x", "transcript": "", "source": "phone_agent"}) is False
+    assert inbox_store.no_caller_speech_row({"voicemail_id": "x", "transcript": "", "source": "phone_agent"}) is True
+    assert inbox_store.no_caller_speech_row({"voicemail_id": "x", "transcript": "Caller: call me", "source": "phone_agent"}) is False
     assert inbox_store.no_caller_speech_row({"voicemail_id": "x", "transcript": "", "callback_status": "pending"}) is False
     assert inbox_store.no_caller_speech_row(row(1)) is False
 
