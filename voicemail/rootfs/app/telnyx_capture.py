@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 from urllib.parse import unquote, urlsplit
 
+import call_summary
 from inbox_store import atomic_write_bytes, exclusive_lock
 
 log = logging.getLogger("voicemail.capture")
@@ -393,6 +394,42 @@ def _channel_words(ch: dict) -> list[tuple[float, str]]:
     return words
 
 
+# 0.9.3: a pause this long (seconds) inside one channel starts a new utterance.
+UTTERANCE_GAP_S = 0.9
+
+
+def _channel_utterances(ch: dict) -> list[tuple[float, str]]:
+    """(start, text) per utterance: words split where the speaker paused."""
+    out: list[tuple[float, str]] = []
+    cur: list[str] = []
+    cur_start = 0.0
+    prev_end: float | None = None
+    for word in ch.get("words") or []:
+        if not isinstance(word, dict):
+            continue
+        token = str(word.get("text") or "").strip()
+        if not token:
+            continue
+        try:
+            start = float(word.get("start") or 0)
+        except (TypeError, ValueError):
+            start = 0.0
+        try:
+            end = float(word.get("end")) if word.get("end") is not None else start
+        except (TypeError, ValueError):
+            end = start
+        if cur and prev_end is not None and start - prev_end > UTTERANCE_GAP_S:
+            out.append((cur_start, " ".join(cur)))
+            cur = []
+        if not cur:
+            cur_start = start
+        cur.append(token)
+        prev_end = max(end, start)
+    if cur:
+        out.append((cur_start, " ".join(cur)))
+    return out
+
+
 def _detection_tokens(ch: dict) -> list[str]:
     """Same tokens used for labels: words when present, otherwise the text field."""
     words = _channel_words(ch)
@@ -520,25 +557,29 @@ def turns_from_stt(result: dict, channels: str) -> str:
     def role_for(idx: int) -> str:
         return "Assistant" if idx == assistant_idx else "Caller"
 
-    words: list[tuple[float, int, str]] = []
+    utterances: list[tuple[float, int, str]] = []
     for ch in chans:
         if not isinstance(ch, dict):
             continue
         idx = _explicit_index(ch)
         if idx is None:
             return _unlabeled_transcript(result, chans)
-        for start, token in _channel_words(ch):
-            words.append((start, idx, token))
-    if words:
-        words.sort()
+        for start, text in _channel_utterances(ch):
+            utterances.append((start, idx, text))
+    if utterances:
+        # 0.9.3: whole utterances, not single words, are ordered by start time,
+        # so talk-over no longer chops both speakers into one-word lines.
+        utterances.sort(key=lambda u: (u[0], u[1]))
         lines: list[dict] = []
-        for _start, idx, token in words:
+        for _start, idx, text in utterances:
             role = role_for(idx)
             if lines and lines[-1]["role"] == role:
-                lines[-1]["text"] += " " + token
+                lines[-1]["text"] += " " + text
             else:
-                lines.append({"role": role, "text": token})
-        return "\n".join(f"{ln['role']}: {ln['text']}" for ln in lines)[:TRANSCRIPT_MAX]
+                lines.append({"role": role, "text": text})
+        return "\n".join(
+            f"{ln['role']}: {call_summary.format_phone_runs(ln['text'])}" for ln in lines
+        )[:TRANSCRIPT_MAX]
     texts = []
     for ch in chans:
         if not isinstance(ch, dict):

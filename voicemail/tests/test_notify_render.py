@@ -47,12 +47,12 @@ def test_header_and_transcript_and_link():
         panel_base_url="http://ha.home.arpa:8123",
     )
     text, html = mail["text"], mail["html"]
-    assert "Jordan Hale" in text and "Number ending 4472" in text
+    assert "Jordan Hale" in text and "(•••) •••-4472" in text
     assert "Early hangup: No" in text
     assert "42 seconds" in text
     assert "Tue Nov 24, 17:15 ET" in text
     assert "Summary" in text and "Saturday afternoon" in text
-    assert "Assistant:" in text and "Caller:" in text
+    assert "CallCatch:" in text and "Caller:" in text and "Assistant:" not in text
     assert notify_render.UNTRUSTED_NOTE in text and notify_render.UNTRUSTED_NOTE in html
     assert text.index(notify_render.UNTRUSTED_NOTE) < text.index("Transcript")
     assert "The recording is saved in CallCatch." in text
@@ -73,9 +73,9 @@ def test_unknown_caller_falls_back_to_last4():
         "transcript": "unlabeled speech",
     }
     mail = notify_render.email(row, ["callcatch-test@proton.me"], "callcatch-test@agentmail.to", include_number=False)
-    assert mail["subject"] == "Number ending 9999 called at 17:15 ET"
+    assert mail["subject"] == "(•••) •••-9999 called at 17:15 ET"
     assert "Early hangup: Yes" in mail["text"]
-    assert "Number ending 9999" in mail["text"]
+    assert "(•••) •••-9999" in mail["text"]
     assert "No recording was saved." in mail["text"]
 
 
@@ -123,10 +123,10 @@ def test_unknown_caller_html_shows_last4_once():
         "transcript": "unlabeled speech",
     }
     mail = notify_render.email(row, ["callcatch-test@proton.me"], "callcatch-test@agentmail.to", include_number=False)
-    assert mail["text"].count("Number ending 9999") == 1
-    assert mail["html"].count("Number ending 9999") == 1
+    assert mail["text"].count("(•••) •••-9999") == 1
+    assert mail["html"].count("(•••) •••-9999") == 1
     assert mail["html"].count("<h1") == 1
     # Named callers still get a last-4 subline.
     named = notify_render.email(FAKE_ROW, ["callcatch-test@proton.me"], "callcatch-test@agentmail.to", include_number=False)
     assert "Jordan Hale" in named["html"]
-    assert named["html"].count("Number ending 4472") == 1
+    assert named["html"].count('font-size:14px">(•••) •••-4472</p>') == 1

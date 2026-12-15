@@ -600,3 +600,12 @@ Set mail_backend: smtp and fill the smtp_* options.  Proton Bridge listens on 12
     echo | openssl s_client -starttls smtp -connect 127.0.0.1:1025 2>/dev/null | openssl x509 -noout -fingerprint -sha256
 
 The username and password come from Bridge, Mailbox details (not the Proton account password).
+
+## Missed-call reminders and badge (0.9.3)
+
+- **Badge:** the Companion app-icon badge shows the number of calls that still need you (Needs action plus Waiting).  CallCatch sends a silent `delete_alert` badge update whenever that number changes.
+- **Buttons:** a new-call push has **Mark handled** (`CALLCATCH_HANDLED_CC-XXXXX`) and **Call back**, which opens CallCatch.  The number is never in the push.  Mark handled sets the call to done, closes any pending callback request, removes the notification and lowers the badge.
+- **Reminders:** an open call is re-sent with the same tag 2 hours after it arrives, then at 09:00 and 18:00 ET, at most 6 times.  Nothing is sent 21:00–08:00 ET.  Calls from before 0.9.3 are not reminded about.
+- **Gate:** every badge, reminder and clear send waits behind `input_boolean.callcatch_notify_dry_run`, the same as every other push.
+- **State:** `/data/callcatch/reminders.json`.  Delete it to reset (the next start treats every call as old).
+- **Sensor self-heal:** CallCatch republishes `sensor.inbound_voicemails` within 60 s if the sensor is missing or another writer overwrote it.  The sensor's `publisher` attribute is the CallCatch version.

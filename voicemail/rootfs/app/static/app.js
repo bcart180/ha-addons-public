@@ -159,7 +159,7 @@
     const list = el("div", "t-turns");
     parsed.turns.forEach((t) => {
       const block = el("div", "t-turn " + t.role);
-      if (t.role !== "note") block.appendChild(el("span", "t-who", t.role === "caller" ? "Caller" : "Assistant"));
+      if (t.role !== "note") block.appendChild(el("span", "t-who", t.role === "caller" ? "Caller" : "CallCatch"));
       const body = el("div", "t-text");
       appendRich(body, t.text, quote);
       block.appendChild(body);

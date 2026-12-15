@@ -158,12 +158,16 @@ async def test_sse_only_accept_gets_event_stream(stack):
 # --- tools -------------------------------------------------------------------
 
 async def test_argument_validation(stack):
-    line, *_ = stack
+    line, cc_app, cc_mod, _ = stack
     headers, _ = await init(line)
     _st, body = await call_tool(line, headers, "delete_everything", {})
     assert body["error"]["code"] == -32602
-    _st, body = await call_tool(line, headers, "take_message", {"reason": "x", "ssn": "1"})
-    assert body["result"]["isError"] and "unknown argument" in body["result"]["content"][0]["text"]
+    # 0.2.3: an unlisted key is dropped (never stored or forwarded); the call is not failed.
+    _st, body = await call_tool(line, headers, "take_message", {"reason": "x", "ssn": "STRAYVALUE77"})
+    assert not body["result"]["isError"]
+    assert "STRAYVALUE77" not in json.dumps(jobs(cc_mod, cc_app)) and "ssn" not in json.dumps(jobs(cc_mod, cc_app))
+    _st, body = await call_tool(line, headers, "take_message", {f"k{i}": "v" for i in range(30)})
+    assert body["result"]["isError"] and "bad arguments" in body["result"]["content"][0]["text"]
     _st, body = await call_tool(line, headers, "take_message", {"reason": "x" * 281})
     assert body["result"]["isError"]
     _st, body = await call_tool(line, headers, "take_message", {"caller_name": "No Reason"})

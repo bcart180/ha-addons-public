@@ -794,6 +794,37 @@ class VoicemailStore:
             self._write(data)
             return copy.deepcopy(item)
 
+    def mark_handled(self, voicemail_id: str, actor: str = "bryson") -> dict | None:
+        """0.9.3: Bryson says the call is dealt with (e.g. the push's Mark handled).
+
+        Sets follow-up to done from any open state (a pending callback request is
+        closed too), marks it heard and records one history entry.  Idempotent:
+        an already handled or spam row is returned unchanged.  None when missing.
+        Does not dial or send."""
+        if actor not in FOLLOWUP_ACTORS:
+            actor = "bryson"
+        with exclusive_lock(self.lock_path):
+            data = self._read()
+            item = data["items"].get(voicemail_id)
+            if not isinstance(item, dict):
+                return None
+            current = effective_followup(item)
+            if current in _HANDLED or current == "spam":
+                return {"item": copy.deepcopy(item), "changed": False}
+            if str(item.get("callback_status") or "") == CALLBACK_PENDING:
+                item["callback_status"] = ""
+                item["callback_requested_at"] = ""
+                item["callback_status_at"] = ""
+                item["callback_note"] = ""
+            _append_history(item, current, "done", actor)
+            item["followup_state"] = "done"
+            item["followup_due"] = ""
+            item["last_actor"] = actor
+            item["heard"] = True
+            data["items"][voicemail_id] = item
+            self._write(data)
+            return {"item": copy.deepcopy(item), "changed": True}
+
     def mark_heard(self, voicemail_id: str = "", short_id: str = "") -> bool:
         vid = voicemail_id.strip()
         sid = short_id.strip()

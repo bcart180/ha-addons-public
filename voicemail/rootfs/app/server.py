@@ -40,6 +40,7 @@ import notify_outbox
 import smtp_send
 import notify_render
 import notify_send
+import reminders
 import sender_domain
 import share_import
 import telnyx_capture
@@ -47,7 +48,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -813,7 +814,10 @@ async def publish_now(app: web.Application) -> bool:
     store = _box(app).get("store")
     if session is None or store is None:
         return False
-    payload = inbox_store.sensor_state(store.list_items())
+    items = store.list_items()
+    payload = inbox_store.sensor_state(items)
+    payload.setdefault("attributes", {})["publisher"] = VERSION
+    payload["attributes"]["badge"] = reminders.badge_count(items)
     if AGENT_TOKEN:
         # R3-L1: phone-agent notices closed unsent after a long hold (count only).
         _calls, outbox = ensure_agent(app)
@@ -1595,6 +1599,8 @@ async def api_ingest(request: web.Request) -> web.Response:
 # --------------------------------------------------------------------------
 
 COMMAND_EVENT = "callcatch_command"
+NOTIFICATION_ACTION_EVENT = "mobile_app_notification_action"
+_HANDLED_ACTION_RE = re.compile(r"^" + notify_render.HANDLED_ACTION_PREFIX + r"(CC-[A-Z0-9]{5})$")
 CORE_WS_URL = os.environ.get("VM_CORE_WS", "ws://supervisor/core/websocket")
 
 
@@ -1646,6 +1652,116 @@ async def handle_command(app: web.Application, data: Any) -> dict:
     return {"ok": True, "idempotent": not result["created"], "event_fired": event_fired}
 
 
+async def handle_notification_action(app: web.Application, data: Any) -> dict:
+    """0.9.3: the Companion "Mark handled" button.  Only CALLCATCH_HANDLED_CC-XXXXX
+    is acted on; every other app's notification action is ignored silently."""
+    action = str((data or {}).get("action") or "") if isinstance(data, dict) else ""
+    m = _HANDLED_ACTION_RE.fullmatch(action)
+    if not m:
+        return {"ok": False, "ignored": True}
+    ref = m.group(1)
+    vid = reminders.vid_for(ref)
+    if legacy_enabled() or not vid:
+        return {"ok": False, "error": "unsupported"}
+    store = ensure_runtime(app)
+    result = store.mark_handled(vid)
+    if result is None:
+        log.info("notification action handled ref=%s not-found", ref)
+        return {"ok": False, "error": "not-found"}
+    await _after_change(app)
+    _box(app)["reminder_tick_at"] = None  # clear the notification and badge now
+    await reminder_tick(app)
+    log.info("notification action handled ref=%s changed=%s", ref, result.get("changed"))
+    return {"ok": True, "changed": bool(result.get("changed"))}
+
+
+async def push_raw(app: web.Application, payload: dict) -> bool:
+    """One Companion notify call (badge, clear or reminder).  True on 2xx."""
+    session = _box(app).get("session")
+    if session is None or not notify_send.NOTIFY_RE.fullmatch(PUSH_SERVICE or ""):
+        return False
+    data = {k: v for k, v in payload.items() if k in ("title", "message", "data")}
+    try:
+        status, _body = await ha_call_service(session, "notify", PUSH_SERVICE, data)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("push raw %s", type(exc).__name__)
+        return False
+    return 200 <= int(status or 0) < 300
+
+
+def ensure_reminders(app: web.Application) -> reminders.ReminderState:
+    box = _box(app)
+    state = box.get("reminder_state")
+    if state is None:
+        state = reminders.ReminderState(data_dir() / "reminders.json")
+        box["reminder_state"] = state
+    return state
+
+
+REMINDER_TICK_S = 60
+
+
+async def reminder_tick(app: web.Application) -> list[dict]:
+    """0.9.3: badge, reminder and clear pushes.  Same dry-run gate as every
+    other CallCatch push; state advances only when every send went through."""
+    box = _box(app)
+    loop_now = asyncio.get_running_loop().time()
+    last = box.get("reminder_tick_at")
+    if last is not None and loop_now - float(last) < REMINDER_TICK_S:
+        return []
+    box["reminder_tick_at"] = loop_now
+    if legacy_enabled() or not notify_send.NOTIFY_RE.fullmatch(PUSH_SERVICE or ""):
+        return []
+    if await notify_gate(app) != "send":
+        return []
+    state = ensure_reminders(app)
+    now_ts = notify_outbox.now_ts()
+    data = state.load(now_ts)
+    items = ensure_runtime(app).list_items()
+    actions = reminders.plan(data, items, now_ts)
+    if not actions:
+        return []
+    calls, _outbox = ensure_agent(app)
+    badge = data.get("badge")
+    ok_all = True
+    for act in actions:
+        if act["kind"] == "badge":
+            ok = await push_raw(app, notify_render.badge_command(act["count"]))
+        elif act["kind"] == "clear":
+            ok = await push_raw(app, notify_render.clear_command(act["ref"]))
+        else:
+            row = calls.by_ref(act["ref"]) or {"ref": act["ref"], "fields": {}}
+            ok = await push_raw(app, notify_render.push(row, reminder=act["n"], badge=badge))
+        log.info("reminder %s ref=%s ok=%s", act["kind"], act.get("ref", "-"), ok)
+        ok_all = ok_all and ok
+    if ok_all:
+        state.save(data)
+    return actions
+
+
+SENSOR_CHECK_S = 60
+
+
+async def sensor_self_heal(app: web.Application) -> bool:
+    """0.9.3: republish when the sensor is missing or another writer (the retired
+    pyscript inbox) overwrote it.  True when a republish was queued."""
+    box = _box(app)
+    loop_now = asyncio.get_running_loop().time()
+    last = box.get("sensor_check_at")
+    if last is not None and loop_now - float(last) < SENSOR_CHECK_S:
+        return False
+    box["sensor_check_at"] = loop_now
+    if legacy_enabled() or not _in_ha() or box.get("session") is None:
+        return False
+    body = await read_entity_payload(app, SENSOR)
+    attrs = (body or {}).get("attributes") if isinstance(body, dict) else None
+    if isinstance(attrs, dict) and attrs.get("source") == "callcatch" and attrs.get("publisher") == VERSION:
+        return False
+    log.info("sensor self-heal: republishing %s", SENSOR)
+    box["sensor_dirty"] = True
+    return True
+
+
 async def command_listener_once(app: web.Application, url: str, token: str) -> None:
     session: ClientSession = _box(app)["session"]
     async with session.ws_connect(url, heartbeat=30) as ws:
@@ -1657,6 +1773,9 @@ async def command_listener_once(app: web.Application, url: str, token: str) -> N
         if auth.get("type") != "auth_ok":
             raise RuntimeError("auth-failed")
         await ws.send_json({"id": 1, "type": "subscribe_events", "event_type": COMMAND_EVENT})
+        await ws.send_json({"id": 2, "type": "subscribe_events", "event_type": NOTIFICATION_ACTION_EVENT})
+        # A (re)connect usually means Home Assistant restarted: republish the sensor.
+        _box(app)["sensor_dirty"] = True
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
                 break
@@ -1667,6 +1786,9 @@ async def command_listener_once(app: web.Application, url: str, token: str) -> N
             if frame.get("type") != "event":
                 continue
             event = frame.get("event") or {}
+            if event.get("event_type") == NOTIFICATION_ACTION_EVENT:
+                await handle_notification_action(app, event.get("data"))
+                continue
             result = await handle_command(app, event.get("data"))
             log.info("command %s ok=%s", (event.get("data") or {}).get("cmd"), result.get("ok"))
 
@@ -2153,7 +2275,8 @@ async def deliver_final(app: web.Application, row: dict) -> None:
                                 panel_base_url=PANEL_BASE_URL)
     mail["created_at"] = created_at
     outbox.enqueue("email", ref, mail)
-    outbox.enqueue("push", ref, notify_render.push(row))
+    outbox.enqueue("push", ref, notify_render.push(
+        row, badge=reminders.badge_count(store.list_items()), quiet=call_summary.quiet_active()))
     await _after_change(app)
     _log_safe(
         f"agent final ref={ref} source={row.get('final_source')} early={'yes' if row.get('hung_up_early') else 'no'} "
@@ -2606,6 +2729,9 @@ async def background(app: web.Application) -> None:
                         await agent_tick(app)
                     if CAPTURE_ON:
                         await capture_tick(app)
+                await sensor_self_heal(app)
+                if AGENT_TOKEN:
+                    await reminder_tick(app)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001

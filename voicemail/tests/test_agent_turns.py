@@ -94,9 +94,13 @@ def test_email_masks_numbers_in_reason_notes_and_best_time_when_full_numbers_off
         assert "5555550188" not in body and "0188" in body
         assert "5555550199" not in body and "0199" in body
     full = notify_render.email(row, ["x@proton.me"], "cc@agentmail.to", include_number=True)
-    assert "REASON 5555550177" in full["text"] and "REASON 5555550177" in full["html"]
-    assert "after 5555550188" in full["text"] and "after 5555550188" in full["html"]
-    assert "callback 5555550199" in full["text"] and "callback 5555550199" in full["html"]
+    # 0.9.3: full numbers read as (XXX) XXX-XXXX.
+    assert "REASON (555) 555-0177" in full["text"] and "REASON (555) 555-0177" in full["html"]
+    assert "after (555) 555-0188" in full["text"] and "after (555) 555-0188" in full["html"]
+    assert "callback (555) 555-0199" in full["text"] and "callback (555) 555-0199" in full["html"]
+    # Masked numbers read as (•••) •••-1234.
+    masked_text = mail["text"]
+    assert "(•••) •••-0177" in masked_text and "(•••) •••-0188" in masked_text
 
 
 def test_email_masks_numbers_in_turns_and_summary_unless_full_numbers_on():
@@ -105,7 +109,8 @@ def test_email_masks_numbers_in_turns_and_summary_unless_full_numbers_on():
     assert "555-555-0142" not in masked["text"] and "5555550142" not in masked["text"] and "0142" in masked["text"]
     assert "555-555-0142" not in masked["html"]
     full = notify_render.email(row, ["x@proton.me"], "cc@agentmail.to", include_number=True)
-    assert "call 555-555-0142" in full["text"]
+    assert "Caller: call (555) 555-0142" in full["text"]
+    assert "Caller: call (•••) •••-0142" in masked["text"]
 
 
 def test_hook_transcript_wins_over_turns_and_status_line():

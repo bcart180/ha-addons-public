@@ -116,6 +116,7 @@ TOOLS = [
     },
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
+MAX_ARG_KEYS = 24
 _ALLOWED = {t["name"]: set(t["inputSchema"]["properties"]) for t in TOOLS}
 _REQUIRED = {t["name"]: set(t["inputSchema"].get("required", [])) for t in TOOLS}
 
@@ -127,6 +128,13 @@ INSTRUCTIONS = (
 )
 
 
+def ignored_count(name: str, args: Any) -> int:
+    """How many argument keys validate() drops for this tool (for a count-only log)."""
+    if name not in TOOL_NAMES or not isinstance(args, dict):
+        return 0
+    return len(set(args) - _ALLOWED[name])
+
+
 def validate(name: str, args: Any) -> tuple[dict | None, str]:
     """Return (clean_args, "") or (None, error_word)."""
     if name not in TOOL_NAMES:
@@ -135,9 +143,11 @@ def validate(name: str, args: Any) -> tuple[dict | None, str]:
         args = {}
     if not isinstance(args, dict):
         return None, "bad-arguments"
-    extra = set(args) - _ALLOWED[name]
-    if extra:
-        return None, "unknown-argument"
+    if len(args) > MAX_ARG_KEYS:
+        return None, "bad-arguments"
+    # 0.2.3: keys the schema does not list are dropped, never used, stored or
+    # logged by name, so a model that adds a stray field does not fail the call.
+    args = {k: v for k, v in args.items() if k in _ALLOWED[name]}
     missing = [k for k in _REQUIRED[name] if not str(args.get(k) or "").strip()]
     if missing:
         return None, "missing-" + missing[0]
