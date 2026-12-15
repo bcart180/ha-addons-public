@@ -1,4 +1,4 @@
-"""GDIT work notice (0.8.8, 0.9.5): zone gate, callback number, redacted synopsis, pins, independent of Proton.
+"""GDIT work notice (0.8.8, 0.9.6): zone gate, callback number, redacted synopsis, pins, independent of Proton.
 
 Fake data only: 555-01xx numbers and invented names.
 """
@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 import call_summary  # noqa: E402
 import gdit_copy  # noqa: E402
 import gdit_redact  # noqa: E402
+import gdit_relay  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -36,6 +37,7 @@ TS = 1_795_558_500  # 2026-11-24 17:15:00 America/New_York
 REF = "CC-G0T01"
 CALLER = "+15555550142"
 IN_ZONE = [gdit_copy.WORK_PERSON]
+RELAY_CFG = gdit_relay.Config("https://10.0.0.5:8443", "t" * 40, "ab" * 32)
 
 
 def _row(**extra) -> dict:
@@ -181,16 +183,25 @@ def test_family_caller_reads_family_member_and_name_appears_nowhere():
         blob = mail["subject"] + mail["text"] + mail["html"]
         assert "rowan" not in blob.lower() and "mom" not in blob.lower(), name
         assert mail["subject"] == "Call from Family member at 17:15 ET", name
-        assert mail["text"].startswith("Call from Family member\n\nCallback: (555) 555-0142\n\nTime: Tue Nov 24, 17:15 ET")
+        assert mail["text"].startswith("Call from Family member\n\nCallback: not provided\n\nTime: Tue Nov 24, 17:15 ET")
+        assert "555" not in blob and "0142" not in blob, name  # no number in the text, the HTML or the subject
+        assert "Callback: not provided" in mail["html"]
         assert "Voicemail left: Yes" in mail["text"] and "Summary: " in mail["text"]
         assert "Call from Family member" in mail["html"]
         assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
     # The family name in the summary is dropped, not shown.
     mail = notify_render.gdit_email(_row(fields={"caller_name": "Rowan", "reason": "Rowan wants to confirm pickup on Saturday."}, summary=""))
     assert "Rowan" not in mail["text"]
-    # A withheld name that is not family stays "unknown caller".
+    # A withheld name that is not family stays "unknown caller" and still shows the number.
     other = notify_render.gdit_email(_row(fields={"caller_name": "Dr Smith Office", "reason": "Wants a quote."}))
     assert other["subject"] == "Call from unknown caller at 17:15 ET"
+    assert "Callback: (555) 555-0142" in other["text"]
+    # The sender refuses a Family member notice that carries a number.
+    fam = notify_render.gdit_email(_row(fields={"caller_name": "Rowan", "reason": "Wants a quote."}))
+    with_number = fam["text"].replace("Callback: not provided", "Callback: (555) 555-0142")
+    assert notify_send.gdit_notice_is_clean(fam["subject"], with_number, fam["html"]) is False
+    assert notify_send.gdit_notice_is_clean(
+        fam["subject"], with_number, fam["html"].replace("not provided", "(555) 555-0142")) is False
     # While the private list is not loaded nobody is identified as family (fail closed).
     gdit_redact.set_private_words("")
     assert gdit_redact.is_family_caller("Rowan Howe") is False
@@ -232,7 +243,9 @@ def test_redaction_removes_family_health_va_address_money_and_government_text():
                   summary="")
     mail = notify_render.gdit_email(sample, test=True)
     assert mail["subject"] == "TEST: Call from Pat Testcaller at 17:15 ET"
-    assert "Summary: Calling about the fence quote." in mail["text"]
+    assert "Summary: Personal call; details withheld." in mail["text"]  # 0.9.6: no clause salvage
+    clean = notify_render.gdit_email(_row(fields={"caller_name": "Pat Testcaller", "reason": "Calling about the fence quote."}))
+    assert "Summary: Calling about the fence quote." in clean["text"]
     blob = (mail["subject"] + mail["text"] + mail["html"]).lower()
     for banned in ("zed", "doctor", "appointment", "12 ", "pinecrest", "address"):
         assert banned not in blob
@@ -268,7 +281,7 @@ def test_legacy_redacted_payload_is_refused():
     payload["subject"] = "Jordan Hale called at 17:15 ET"
     payload["text"] = "Jordan Hale called at 17:15 ET.\n\nSee Proton for the full message."
     payload["html"] = "<p>See Proton for the full message.</p>"
-    assert notify_send.build_gdit_agentmail_body(payload, notify_send.GDIT_RECIPIENT) is None
+    assert notify_send.build_gdit_body(payload, notify_send.GDIT_RECIPIENT) is None
 
 
 def test_proton_pin_unchanged_and_refuses_gdit():
@@ -308,13 +321,13 @@ def test_mail_to_schema_stays_proton_only():
 
 def test_gdit_body_and_idempotency_are_distinct():
     payload = notify_render.gdit_email(_row())
-    body = notify_send.build_gdit_agentmail_body(payload, notify_send.GDIT_RECIPIENT)
+    body = notify_send.build_gdit_body(payload, notify_send.GDIT_RECIPIENT)
     assert body is not None
     assert body["to"] == [gdit_copy.GDIT_RECIPIENT]
-    assert body["labels"] == ["callcatch", "callcatch_gdit_notice"]
+    assert set(body) == {"to", "subject", "text", "html"}
     protonish = dict(payload)
     protonish["category"] = notify_send.CATEGORY
-    assert notify_send.build_gdit_agentmail_body(protonish, notify_send.GDIT_RECIPIENT) is None
+    assert notify_send.build_gdit_body(protonish, notify_send.GDIT_RECIPIENT) is None
     job = {"id": f"gdit:{REF}", "ref": REF}
     assert notify_send.idempotency_key({"id": f"email:{REF}", "ref": REF}) == f"callcatch-{REF}"
     assert notify_send.gdit_idempotency_key(job) == f"callcatch-gdit-{REF}"
@@ -394,7 +407,7 @@ async def test_option_default_off_is_quiet_disabled(monkeypatch, tmp_path, caplo
         agentmail_inbox="callcatch-test@agentmail.to",
     )
     assert mod.GDIT_WORK_COPY is False
-    assert mod.VERSION == "0.9.5"
+    assert mod.VERSION == "0.9.6"
     async with TestClient(TestServer(mod.make_app())) as client:
         app = client.server.app
         sent = []
@@ -509,7 +522,7 @@ async def test_presence_fail_closed_skips_notice(monkeypatch, tmp_path, caplog, 
 
 @pytest.mark.asyncio
 async def test_gdit_is_independent_of_the_proton_email(monkeypatch, tmp_path, caplog):
-    """0.9.5: no email sender, a 403 email, or a held email never stops the work notice."""
+    """0.9.6: no email sender, a 403 email, or a held email never stops the work notice."""
     caplog.set_level(logging.INFO)
     for label, senders_for in (
         ("no-email-sender", lambda fake, dead: {"push": fake, "gdit": fake}),
@@ -558,14 +571,17 @@ async def test_gdit_is_not_sent_when_away_even_if_proton_sent(monkeypatch, tmp_p
         assert f"email:{ref}" in sent and f"gdit:{ref}" not in sent
 
 
-def test_gdit_sender_is_built_without_the_proton_route(monkeypatch, tmp_path):
-    """The work notice keeps its AgentMail sender when the Proton route is not AgentMail."""
+def test_gdit_has_no_agentmail_path(monkeypatch, tmp_path):
+    """0.9.6 (Rule 7): the notice goes only through the Mac mini relay."""
     import inspect
 
+    for gone in ("agentmail_gdit_sender", "build_gdit_agentmail_body", "LABELS_GDIT"):
+        assert not hasattr(notify_send, gone), gone
     src = inspect.getsource(_mod(monkeypatch, tmp_path).build_senders)
     gdit_at = src.index('senders["gdit"]')
-    assert src.rindex("if GDIT_WORK_COPY", 0, gdit_at) > src.rindex("mail_ready()", 0, gdit_at)
-    assert "sender_allowed(AGENTMAIL_INBOX)" in src
+    block = src[src.rindex("if GDIT_WORK_COPY", 0, gdit_at):]
+    assert "gdit_relay.relay_sender" in block
+    assert "agentmail" not in block.lower() and "AGENTMAIL" not in block
 
 
 def test_outbox_accepts_gdit_kind():
@@ -597,10 +613,7 @@ async def test_stale_gdit_sender_does_not_send():
         async def presence():
             return "Work", IN_ZONE
 
-        sender = notify_send.agentmail_gdit_sender(
-            lambda: _Dead(), "callcatch-test@agentmail.to", "am-key-555-not-real",
-            presence_check=presence,
-        )
+        sender = gdit_relay.relay_sender(lambda: _Dead(), RELAY_CFG, presence_check=presence)
         job = {
             "id": f"gdit:{REF}",
             "ref": REF,
@@ -626,10 +639,7 @@ async def test_send_time_presence_recheck_fails_closed():
     async def presence():
         return "home", []
 
-    sender = notify_send.agentmail_gdit_sender(
-        lambda: _Dead(), "callcatch-test@agentmail.to", "am-key-555-not-real",
-        presence_check=presence,
-    )
+    sender = gdit_relay.relay_sender(lambda: _Dead(), RELAY_CFG, presence_check=presence)
     import time
     job = {
         "id": f"gdit:{REF}",
@@ -654,10 +664,7 @@ async def test_send_time_requires_zone_work_membership():
     async def presence():
         return "Work", []
 
-    sender = notify_send.agentmail_gdit_sender(
-        lambda: _Dead(), "callcatch-test@agentmail.to", "am-key-555-not-real",
-        presence_check=presence,
-    )
+    sender = gdit_relay.relay_sender(lambda: _Dead(), RELAY_CFG, presence_check=presence)
     import time
     job = {
         "id": f"gdit:{REF}",
@@ -682,10 +689,7 @@ async def test_send_time_zone_read_failure_is_work_unknown():
     async def presence():
         return "Work", None
 
-    sender = notify_send.agentmail_gdit_sender(
-        lambda: _Dead(), "callcatch-test@agentmail.to", "am-key-555-not-real",
-        presence_check=presence,
-    )
+    sender = gdit_relay.relay_sender(lambda: _Dead(), RELAY_CFG, presence_check=presence)
     import time
     job = {
         "id": f"gdit:{REF}",
@@ -701,7 +705,7 @@ async def test_send_time_zone_read_failure_is_work_unknown():
 def test_presence_check_is_required():
     import inspect
 
-    param = inspect.signature(notify_send.agentmail_gdit_sender).parameters["presence_check"]
+    param = inspect.signature(gdit_relay.relay_sender).parameters["presence_check"]
     assert param.default is inspect.Parameter.empty
     assert param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
 
@@ -715,10 +719,7 @@ async def test_missing_presence_check_fails_closed():
             posted.append(True)
             raise AssertionError("must not post without a presence check")
 
-    sender = notify_send.agentmail_gdit_sender(
-        lambda: _Dead(), "callcatch-test@agentmail.to", "am-key-555-not-real",
-        presence_check=None,
-    )
+    sender = gdit_relay.relay_sender(lambda: _Dead(), RELAY_CFG, presence_check=None)
     import time
     job = {
         "id": f"gdit:{REF}",
@@ -804,3 +805,322 @@ def test_unconfigured_private_list_fails_closed_to_number_label_and_fallback():
     assert "Callback: (555) 555-0142" in mail["text"]
     assert "Summary: Personal call; details withheld." in mail["text"]
     assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
+
+
+# ---------------------------------------------------------------- 0.9.6
+
+
+class _Resp:
+    def __init__(self, status):
+        self.status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _Session:
+    """Records every POST; answers with the given status or raises."""
+
+    def __init__(self, status=200, exc=None):
+        self.status, self.exc, self.posts = status, exc, []
+
+    async def close(self):
+        return None
+
+    def post(self, url, **kwargs):
+        self.posts.append((url, kwargs))
+        if self.exc:
+            raise self.exc
+        return _Resp(self.status)
+
+
+def _fresh_job(**extra):
+    import time
+
+    job = {"id": f"gdit:{REF}", "ref": REF, "created_at": time.time(),
+           "payload": notify_render.gdit_email(_row(fields={"reason": "Wants a quote."}))}
+    job.update(extra)
+    return job
+
+
+async def _at_work():
+    return "Work", IN_ZONE
+
+
+def test_relay_config_is_https_private_pinned_and_token_protected():
+    ok = gdit_relay.Config("https://10.0.0.5:8443", "t" * 40, "AB:" * 31 + "AB")
+    assert ok.problem() == "" and ok.url() == "https://10.0.0.5:8443/v1/gdit-notice"
+    assert gdit_relay.Config("https://mac-mini.home.arpa", "t" * 40, "ab" * 32).url().endswith(":443/v1/gdit-notice")
+    for url in ("", "http://10.0.0.5:8443", "https://relay.example.com", "https://8.8.8.8", "https://user:pw@10.0.0.5",
+                "https://10.0.0.5/path", "https://10.0.0.5?x=1", "ftp://10.0.0.5", "https://[::1]:8443", "https://10.0.0.5:99999"):
+        assert gdit_relay.Config(url, "t" * 40, "ab" * 32).problem() == "relay-url", url
+    assert gdit_relay.Config("https://10.0.0.5", "short", "ab" * 32).problem() == "relay-token"
+    assert gdit_relay.Config("https://10.0.0.5", "t" * 40, "nothex").problem() == "relay-pin"
+    assert "t" * 40 not in repr(ok) and "10.0.0.5" not in repr(ok)
+
+
+@pytest.mark.asyncio
+async def test_relay_sender_posts_the_pinned_notice_with_token_key_and_cert_pin():
+    import aiohttp
+
+    sess = _Session(200)
+    send = gdit_relay.relay_sender(lambda: sess, RELAY_CFG, presence_check=_at_work)
+    assert await send(_fresh_job()) == (True, "sent", False)
+    (url, kw), = sess.posts
+    assert url == "https://10.0.0.5:8443/v1/gdit-notice"
+    assert kw["headers"]["Authorization"] == "Bearer " + "t" * 40
+    assert kw["headers"]["Idempotency-Key"] == f"callcatch-gdit-{REF}"
+    assert kw["allow_redirects"] is False
+    assert isinstance(kw["ssl"], aiohttp.Fingerprint)
+    body = kw["json"]
+    assert set(body) == {"ref", "to", "subject", "text", "html"} and body["ref"] == REF
+    assert body["to"] == [gdit_copy.GDIT_RECIPIENT]
+    assert "Callback: (555) 555-0142" in body["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,retry", [(401, False), (403, False), (404, False), (408, True), (429, True),
+                                          (500, True), (503, True)])
+async def test_relay_status_codes(status, retry):
+    send = gdit_relay.relay_sender(lambda: _Session(status), RELAY_CFG, presence_check=_at_work)
+    ok, code, r = await send(_fresh_job())
+    assert (ok, r) == (False, retry) and code == f"http-{status}"
+    boom = gdit_relay.relay_sender(lambda: _Session(exc=ConnectionError("x")), RELAY_CFG, presence_check=_at_work)
+    ok, code, r = await boom(_fresh_job())
+    assert (ok, code, r) == (False, "connectionerror", True)
+
+
+@pytest.mark.asyncio
+async def test_relay_not_configured_waits_in_the_queue_and_never_posts():
+    sess = _Session(200)
+    send = gdit_relay.relay_sender(lambda: sess, gdit_relay.Config("", "", ""), presence_check=_at_work)
+    assert await send(_fresh_job()) == (False, "relay-not-configured", True)
+    assert sess.posts == []
+    # a stale job is dropped for good, configured or not
+    assert await send(_fresh_job(created_at=1.0)) == (False, "stale", False)
+
+
+@pytest.mark.asyncio
+async def test_relay_refuses_a_body_that_is_not_the_pinned_clean_notice():
+    sess = _Session(200)
+    send = gdit_relay.relay_sender(lambda: sess, RELAY_CFG, presence_check=_at_work)
+    job = _fresh_job()
+    job["payload"] = dict(job["payload"], to=["someone@example.com"])
+    assert await send(job) == (False, "blocked-payload", False)
+    job = _fresh_job()
+    job["payload"] = dict(job["payload"], html=job["payload"]["html"] + "<p>x</p>")
+    assert await send(job) == (False, "blocked-payload", False)
+    assert sess.posts == []
+    other = gdit_relay.relay_sender(lambda: sess, RELAY_CFG, presence_check=_at_work, recipient="someone@example.com")
+    assert await other(_fresh_job()) == (False, "blocked-address", False)
+    assert sess.posts == []
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_relay_queues_then_drops_after_15_min_with_no_agentmail(monkeypatch, tmp_path):
+    import time
+
+    mod = _mod(monkeypatch, tmp_path)  # AgentMail key and inbox ARE configured; the relay is not
+    assert mod.GDIT_RELAY.problem() != ""
+    async with TestClient(TestServer(mod.make_app())) as client:
+        app = client.server.app
+        fake = _Session(200)
+        mod._box(app)["session"] = fake
+        _patch_ha(mod, "off", "Work")
+        senders = mod.build_senders(app)
+        assert "gdit" in senders
+        mod._box(app)["senders"] = senders
+        ref = await _finalize(mod, client, "relay-off")
+        await mod.agent_tick(app)
+        _calls, outbox = mod.ensure_agent(app)
+        job = outbox.get(f"gdit:{ref}")
+        assert job["status"] == "pending" and job["last_code"] == "relay-not-configured" and job["attempts"] >= 1
+        assert job["payload"]  # queued, not lost
+        # whatever else was posted, nothing carries the GDIT notice or the pinned address
+        for _url, kw in fake.posts:
+            assert gdit_copy.GDIT_RECIPIENT not in str(kw.get("json"))
+            assert "Callback:" not in str(kw.get("json"))
+        # fifteen minutes later the queue drops it, payload cleared
+        dropped = mod.expire_stale_gdit(outbox, now=time.time() + 16 * 60)
+        assert dropped == [f"gdit:{ref}"]
+        assert outbox.get(f"gdit:{ref}")["status"] == "expired"
+        assert outbox.get(f"gdit:{ref}")["payload"] == {}
+        # and a fresh pending job is not dropped early
+        assert mod.expire_stale_gdit(outbox, now=time.time()) == []
+
+
+def test_relay_options_are_in_the_schema_and_translations():
+    root = pathlib.Path(__file__).resolve().parents[1]
+    config = (root / "config.yaml").read_text()
+    trans = (root / "translations" / "en.yaml").read_text()
+    for name in ("gdit_relay_url", "gdit_relay_token", "gdit_relay_tls_sha256"):
+        assert f"  {name}:" in config and f"  {name}:" in trans
+    assert "gdit_relay_token: password?" in config
+    assert 'gdit_work_copy: false' in config
+    docs = " ".join((root / "DOCS.md").read_text().split())
+    assert "never sends it through AgentMail" in docs and "once in the plain-text part" in docs
+    assert gdit_copy.GDIT_RECIPIENT not in docs and gdit_copy.GDIT_RECIPIENT not in (root / "CHANGELOG.md").read_text()
+
+
+# ---- family: no number anywhere
+
+def test_family_notice_has_no_number_in_any_part_and_is_still_complete():
+    mail = notify_render.gdit_email(_row(fields={"caller_name": "Rowan Howe", "reason": "Wants a quote."}))
+    assert mail["text"] == ("Call from Family member\n\nCallback: not provided\n\nTime: Tue Nov 24, 17:15 ET"
+                            "\n\nVoicemail left: Yes\n\nSummary: Wants a quote.")
+    for part in (mail["subject"], mail["text"], mail["html"]):
+        assert "555" not in part and "0142" not in part
+    assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
+    # a named, non-family caller keeps the number, once in each part
+    plain = notify_render.gdit_email(_row(fields={"reason": "Wants a quote."}))
+    assert plain["text"].count("(555) 555-0142") == 1 and plain["html"].count("(555) 555-0142") == 1
+
+
+# ---- M-1: stems, number words, non-ASCII, no salvage
+
+@pytest.mark.parametrize("bad", [
+    "Wants to talk about alcohol", "Calling about rehab", "about the meds", "needs a Rx refill", "psychiatric visit",
+    "asked about ketamine", "TMS appointment", "from the V.A. office", "paid in cash", "late on rent",
+    "my therapist called", "pharmacy is ready", "prescribed something", "owes a few thousand", "the landlord called",
+    "she is in rehabs", "two medications", "about the divorce", "custody schedule", "counseling session",
+    "four one zero five five five", "call back at five five five zero one four two", "nine, one, one, two",
+])
+def test_m1_stems_and_number_words_send_the_fixed_line(bad):
+    assert gdit_redact.safe_purpose(bad) == gdit_redact.FALLBACK_PURPOSE, bad
+    assert gdit_redact.purpose_is_safe(bad + ".") is False
+
+
+@pytest.mark.parametrize("bad", [
+    "Wants a quote for the f\u00e9nce", "Ｒehab call", "reh\u200bab call", "al\u00adcohol", "Wants a quote \u0432 today",
+    "Wants a quote \u2603",
+])
+def test_m1_non_ascii_letters_and_hidden_characters_send_the_fixed_line(bad):
+    assert gdit_redact.safe_purpose(bad) == gdit_redact.FALLBACK_PURPOSE, bad
+
+
+def test_m1_normalization_keeps_plain_text_and_curly_quotes():
+    assert gdit_redact.normalize("Ｗants\u200b a quote") == "Wants a quote"
+    assert gdit_redact.safe_purpose("Wants a quote for the fence \u2014 thanks") != gdit_redact.FALLBACK_PURPOSE
+    assert gdit_redact.safe_purpose("It\u2019s about the fence quote") != gdit_redact.FALLBACK_PURPOSE
+
+
+def test_m1_no_clause_salvage_and_any_unsafe_source_wins():
+    assert gdit_redact.safe_purpose("Wants a quote, and a ketamine refill") == gdit_redact.FALLBACK_PURPOSE
+    assert gdit_redact.safe_purpose("Wants a quote. Zed said so.") == gdit_redact.FALLBACK_PURPOSE
+    # a safe first source does not rescue an unsafe second one (they describe the same call)
+    assert gdit_redact.safe_purpose("Wants a quote.", "Also mentioned the meds.") == gdit_redact.FALLBACK_PURPOSE
+    assert gdit_redact.safe_purpose("Wants a quote for the fence.") == "Wants a quote for the fence."
+    mail = notify_render.gdit_email(_row(fields={"reason": "Wants a quote.", }, summary="Asked about rehab hours."))
+    assert "Summary: Personal call; details withheld." in mail["text"]
+    # the sender repeats the check
+    ok = notify_render.gdit_email(_row(fields={"reason": "Wants a quote."}))
+    bad_text = ok["text"].replace("Wants a quote.", "Asked about rehab.")
+    assert notify_send.gdit_notice_is_clean(ok["subject"], bad_text, ok["html"]) is False
+
+
+# ---- L-1: a hidden caller name must not show in the summary
+
+def test_l1_hidden_name_token_in_summary_sends_the_fixed_line():
+    gdit_redact.set_private_words("Zed, Rowan, Pinecrest")
+    fam = notify_render.gdit_email(_row(fields={"caller_name": "Aunt Marnie Quill", "reason": "Marnie wants to confirm pickup."}))
+    assert fam["subject"].startswith("Call from Family member")
+    assert "Marnie" not in fam["text"] + fam["html"] and "Quill" not in fam["text"]
+    assert "Summary: Personal call; details withheld." in fam["text"]
+    unk = notify_render.gdit_email(_row(fields={"caller_name": "Dr Smith Office", "reason": "Smith wants a quote."}))
+    assert unk["subject"].startswith("Call from unknown caller")
+    assert "Summary: Personal call; details withheld." in unk["text"]
+    # a shown name may appear in its own summary; nothing is hidden
+    shown = notify_render.gdit_email(_row(fields={"caller_name": "Jordan Hale", "reason": "Jordan wants a quote."}))
+    assert "Call from Jordan Hale" in shown["text"] and "Summary: Jordan wants a quote." in shown["text"]
+    assert gdit_redact.mentions_name("see MARNIE tomorrow", "Marnie Quill") is True
+    assert gdit_redact.mentions_name("Marnieville", "Marnie") is False
+    assert gdit_redact.mentions_name("anything", "") is False
+
+
+# ---- L-2: no payload on dead jobs
+
+@pytest.mark.asyncio
+async def test_l2_dead_gdit_job_payload_is_cleared(tmp_path):
+    ob = notify_outbox.Outbox(tmp_path / "ob.json")
+    ob.enqueue("gdit", REF, notify_render.gdit_email(_row()))
+    ob.enqueue("email", "CC-EM001", {"subject": "keep me"})
+
+    async def dead(job):
+        return False, "http-403", False
+
+    await ob.pump_once({"gdit": dead, "email": dead})
+    g, e = ob.get(f"gdit:{REF}"), ob.get("email:CC-EM001")
+    assert g["status"] == "dead" and g["payload"] == {}
+    assert e["status"] == "dead" and e["payload"] == {"subject": "keep me"}  # other kinds are unchanged
+    ob.enqueue("gdit", "CC-AB12C", notify_render.gdit_email(_row()))
+
+    async def retry_forever(job):
+        return False, "relay-not-configured", True
+
+    base = notify_outbox.now_ts()
+    for step in range(notify_outbox.MAX_ATTEMPTS):
+        await ob.pump_once({"gdit": retry_forever}, clock=base + (step + 1) * 10**5)
+    assert ob.get("gdit:CC-AB12C")["status"] == "dead" and ob.get("gdit:CC-AB12C")["payload"] == {}
+
+
+def test_l2_scrub_purges_old_closed_payloads_but_not_pending(tmp_path):
+    ob = notify_outbox.Outbox(tmp_path / "ob.json")
+    payload = notify_render.gdit_email(_row())
+    for ref in ("CC-AAAAA", "CC-BBBBB", "CC-CCCCC", "CC-DDDDD"):
+        ob.enqueue("gdit", ref, dict(payload))
+    data = ob._read()
+    data["jobs"]["gdit:CC-AAAAA"]["status"] = "dead"
+    data["jobs"]["gdit:CC-BBBBB"]["status"] = "expired"
+    data["jobs"]["gdit:CC-CCCCC"]["status"] = "sent"
+    ob._write(data)
+    assert ob.scrub_closed_gdit() == 3
+    assert all(ob.get(f"gdit:{r}")["payload"] == {} for r in ("CC-AAAAA", "CC-BBBBB", "CC-CCCCC"))
+    assert ob.get("gdit:CC-DDDDD")["payload"]["subject"].startswith("Call from ")
+    assert ob.scrub_closed_gdit() == 0
+    raw = (tmp_path / "ob.json").read_text()
+    assert raw.count('"payload": {}') == 3  # only the pending job still holds its notice
+
+
+@pytest.mark.asyncio
+async def test_l2_startup_purges_dead_payloads_from_the_outbox_file(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    mod = _mod(monkeypatch, tmp_path)
+    app = mod.make_app()
+    _calls, outbox = mod.ensure_agent(app)
+    outbox.enqueue("gdit", "CC-DEAD1", notify_render.gdit_email(_row()))
+    data = outbox._read()
+    data["jobs"]["gdit:CC-DEAD1"]["status"] = "dead"
+    outbox._write(data)
+    assert outbox.get("gdit:CC-DEAD1")["payload"]
+    async with TestClient(TestServer(app)):
+        pass
+    assert outbox.get("gdit:CC-DEAD1")["payload"] == {}
+    assert "gdit scrub payloads n=1" in caplog.text and "Jordan" not in caplog.text
+
+
+# ---- L-3: the HTML must equal the HTML rebuilt from the parsed fields
+
+def test_l3_html_is_rebuilt_from_the_text_and_must_match():
+    mail = notify_render.gdit_email(_row(fields={"reason": "Wants a quote."}))
+    subj, text, html = mail["subject"], mail["text"], mail["html"]
+    assert notify_send.gdit_notice_is_clean(subj, text, html) is True
+    tests = {
+        "extra hidden paragraph": html.replace("</div>", '<p style="display:none">more</p></div>'),
+        "html comment": html.replace("</body>", "<!-- note --></body>"),
+        "changed summary": html.replace("Wants a quote.", "Wants a different quote."),
+        "changed time": html.replace("17:15 ET", "17:16 ET"),
+        "style change": html.replace("font-size:16px", "font-size:1px", 1),
+        "voicemail flipped": html.replace("Voicemail left: Yes", "Voicemail left: No"),
+        "label differs": html.replace("Jordan Hale", "Someone Else"),
+    }
+    for what, bad in tests.items():
+        assert bad != html, what
+        assert notify_send.gdit_notice_is_clean(subj, text, bad) is False, what
+    # text changed but the html kept: also refused
+    assert notify_send.gdit_notice_is_clean(subj, text.replace("Wants a quote.", "Other."), html) is False
+    # TEST prefix round-trips
+    t = notify_render.gdit_email(_row(fields={"reason": "Wants a quote."}), test=True)
+    assert notify_send.gdit_notice_is_clean(t["subject"], t["text"], t["html"]) is True

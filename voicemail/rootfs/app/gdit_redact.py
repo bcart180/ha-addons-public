@@ -15,6 +15,7 @@ make a clause unsafe.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 FALLBACK_PURPOSE = "Personal call; details withheld."
 PURPOSE_MAX = 160  # 0.9.5: whole synopsis incl. the closing period
@@ -62,6 +63,20 @@ _LINK = re.compile(r"https?:|www\.|\.com\b|\.net\b|\.org\b|\.gov\b|\.mil\b|://",
 _MONEY_SIGN = re.compile(r"[$€£%#@]")
 _STREET = re.compile(r"\b\d{1,6}\s+[A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){0,3}\s+"
                      r"(?:st|street|ave|avenue|rd|road|dr|drive|ln|lane|way|blvd|ct|court|pl|place|cir|circle|ter|terrace)\b", re.I)
+# 0.9.6 (SA M-1): the deny-list above is exact words only, so the synopsis is also
+# refused on stems and plurals, spelled-out digit runs, and any non-ASCII letter.
+_INVISIBLE = re.compile(r"[\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]")
+_NON_ASCII = re.compile(r"[^\x00-\x7f\u2018\u2019\u201c\u201d\u2013\u2014\u2026]")
+_NUMWORD = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine|ten)"
+_NUMWORD_RUN = re.compile(r"\b%s(?:[\s,.\-]+%s){3,}\b" % (_NUMWORD, _NUMWORD), re.I)
+_STEMS = re.compile(
+    r"\b(?:psych\w*|therap\w*|medic\w*|pharm\w*|prescri\w*|diagnos\w*|ortho\w*|counsel\w*|rehab\w*|detox\w*|"
+    r"sober\w*|alcohol\w*|addict\w*|suicid\w*|overdos\w*|ketamin\w*|spravato|psilocyb\w*|tms|rx|meds?|refills?|"
+    r"v\.?\s?a\.?|ptsd|er|hospice|oncolog\w*|chemo\w*|pregnan\w*|divorc\w*|separat\w*|custod\w*|visitation|"
+    r"guardian|grandkid\w*|step\w+|in-laws?|bucks|grand|thousand|hundred|million|cash|owe\w*|rent|landlord|"
+    r"lease|evict\w*|fees?|fines?|pension|retire\w*|tsp|ira|cac|deers|rapids|"
+    r"doctor\w*|nurs\w*|clinic\w*|hospital\w*|surg\w*|appoint\w*|disab\w*|veteran\w*|anxi\w*|depress\w*|"
+    r"trauma\w*|insur\w*|mortgag\w*|bank\w*|loan\w*|salar\w*|child\w*|famil\w*|spous\w*|wife\w*|husband\w*)\b", re.I)
 _LABEL_OK = re.compile(r"^[A-Za-z][A-Za-z .'\-]{0,38}[A-Za-z.]$")
 
 
@@ -86,9 +101,23 @@ def configured() -> bool:
     return _PRIVATE is not None
 
 
+def normalize(text: str) -> str:
+    """NFKC, then drop zero-width, soft-hyphen and bidi characters (fullwidth and other
+    compatibility letters become plain ASCII, so they cannot hide a listed word)."""
+    return _INVISIBLE.sub("", unicodedata.normalize("NFKC", str(text or "")))
+
+
+def extra_unsafe(text: str) -> bool:
+    """0.9.6: a non-ASCII letter, a spelled-out digit run, or a stem hit."""
+    t = normalize(text)
+    return bool(_NON_ASCII.search(t) or _NUMWORD_RUN.search(t) or _STEMS.search(t))
+
+
 def unsafe(text: str) -> bool:
     """True when the text mentions anything the GDIT notice must never carry."""
-    t = str(text or "")
+    t = normalize(text)
+    if extra_unsafe(t):
+        return True
     if _PRIVATE is not None and _PRIVATE.search(t):
         return True
     if _WORDS.search(t) or _DIGIT_RUN.search(t) or _EMAIL.search(t) or _LINK.search(t):
@@ -97,7 +126,7 @@ def unsafe(text: str) -> bool:
 
 
 def _clean(text: str) -> str:
-    t = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))
+    t = re.sub(r"[\x00-\x1f\x7f]+", " ", normalize(text))
     return re.sub(r"\s+", " ", t).strip()
 
 
@@ -116,9 +145,15 @@ _GREETING = re.compile(r"^(hi|hello|hey|good (morning|afternoon|evening)|this is
 
 
 def safe_purpose(*sources: str) -> str:
-    """One short neutral sentence, or ``FALLBACK_PURPOSE`` when nothing safe is left."""
+    """One short neutral sentence, or FALLBACK_PURPOSE when anything is doubtful.
+
+    0.9.6 (SA M-1): no fragment salvage.  If ANY sentence of ANY source is unsafe
+    (deny-list word, stem, spelled-out number run, non-ASCII letter, digits, link),
+    the whole line is the fixed fallback, because the sources describe the same call.
+    """
     if not configured():
         return FALLBACK_PURPOSE  # fail closed: no private deny-list, no free text
+    cands = []
     for source in sources:
         text = _clean(source)
         if not text:
@@ -127,19 +162,14 @@ def safe_purpose(*sources: str) -> str:
             sentence = sentence.strip(" .!?;,")
             if not sentence:
                 continue
-            if not unsafe(sentence):
-                cand = sentence
-            else:
-                kept = [c.strip(" .!?;,") for c in
-                        re.split(r"[;,]|\band\b|\bbut\b|\bbecause\b|\bso\b", sentence, flags=re.I)]
-                kept = [c for c in kept if c and not unsafe(c)]
-                cand = ", ".join(kept[:2])
-            if not cand:
-                continue
-            if _GREETING.match(cand) and len(cand.split()) <= 6:
-                continue
-            return _finish(cand)
-    return FALLBACK_PURPOSE  # only a greeting survived: not a purpose
+            if unsafe(sentence):
+                return FALLBACK_PURPOSE
+            cands.append(sentence)
+    for cand in cands:
+        if _GREETING.match(cand) and len(cand.split()) <= 6:
+            continue
+        return _finish(cand)
+    return FALLBACK_PURPOSE  # nothing, or only a greeting: not a purpose
 
 
 def _finish(text: str) -> str:
@@ -178,6 +208,15 @@ def is_family_caller(name: str) -> bool:
     if not configured() or not n:
         return False
     return bool(_PRIVATE.search(n) or _FAMILY_WORDS.search(n))
+
+
+def mentions_name(text: str, name: str) -> bool:
+    """L-1: True when any name token (2+ letters, whole word, any case) of name is in text."""
+    hay = normalize(text)
+    for tok in re.findall(r"[A-Za-z][A-Za-z'\-]+", normalize(name)):
+        if len(tok) >= 2 and re.search(r"(?<!\w)%s(?!\w)" % re.escape(tok), hay, re.I):
+            return True
+    return False
 
 
 def label_is_safe(text: str) -> bool:
