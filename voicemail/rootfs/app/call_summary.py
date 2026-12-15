@@ -194,6 +194,45 @@ def pretty_number(d: str) -> str:
     return d
 
 
+# 0.9.3: display helpers.  Masked numbers read as (•••) •••-1234 and spoken or
+# typed US numbers read as (XXX) XXX-XXXX.  Display only: stored rows, the
+# sensor's machine fields and the mask itself are unchanged.
+_MASK_DISPLAY_RE = re.compile(r"(?<![\d)])•••(\d{4})(?!\d)")
+# One phone run on one line: digits with at most 3 separator characters
+# between them (spaces, commas, dots, dashes, parentheses).  Bounded, so a
+# hostile transcript cannot cause super-linear backtracking.
+_DISPLAY_RUN_RE = re.compile(r"(?<![\w+])\+?\(?\d(?:[ ,.\-()]{0,3}\d){9,10}\)?(?![\w])")
+DISPLAY_MAX = 60_000
+
+
+def masked_display(text: Any) -> str:
+    """'•••1234' -> '(•••) •••-1234' everywhere in text."""
+    return _MASK_DISPLAY_RE.sub(lambda m: f"(•••) •••-{m.group(1)}", str(text or "")[:DISPLAY_MAX])
+
+
+def masked_number_display(num: Any) -> str:
+    """A number as '(•••) •••-1234', or "" when it has fewer than 4 digits."""
+    d = digits(strip_format(num))
+    return f"(•••) •••-{d[-4:]}" if len(d) >= 4 else ""
+
+
+def format_phone_runs(text: Any) -> str:
+    """Every 10-digit US number (or 11 with a leading 1) in text as (XXX) XXX-XXXX.
+
+    Handles spoken runs such as '4 1 0 5 5 5 0 1 4 2' and '410-555-0142'.  Runs
+    that are not a valid NANP number are left as they are."""
+    def fmt(m: re.Match) -> str:
+        run = m.group(0)
+        d = digits(run)
+        if len(d) == 11 and d.startswith("1"):
+            d = d[1:]
+        if len(d) != 10 or d[0] in "01" or d[3] in "01":
+            return run
+        return pretty_number(d)
+
+    return _DISPLAY_RUN_RE.sub(fmt, str(text or "")[:DISPLAY_MAX])
+
+
 def _same_number(a: str, b: str) -> bool:
     if len(a) < 7 or len(b) < 7:
         return False

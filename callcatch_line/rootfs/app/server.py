@@ -581,6 +581,7 @@ async def mcp_post(request: web.Request) -> web.Response:
         if not st["tool_calls"].allow():
             return _reply(request, {"jsonrpc": "2.0", "id": rid,
                                     "result": _text("Too many requests.  Wait a moment.", error=True)})
+        ignored = tools.ignored_count(name, params.get("arguments"))
         args, err = tools.validate(name, params.get("arguments"))
         if args is None:
             if err == "unknown-tool":
@@ -599,8 +600,8 @@ async def mcp_post(request: web.Request) -> web.Response:
                     "Not saved: this connection has no call id.  Reconnect and try again.", error=True)})
         result, code, ref = await run_tool(request.app, name, args, key, hint, _conversation_id(request, cfg),
                                            _call_start(request, cfg))
-        log.info("tool=%s code=%s ref=%s ms=%d from=%s", name, code, ref or "-",
-                 int((time.monotonic() - started) * 1000), last4(hint))
+        log.info("tool=%s code=%s ref=%s ms=%d from=%s ignored=%d", name, code, ref or "-",
+                 int((time.monotonic() - started) * 1000), last4(hint), ignored)
         return _reply(request, {"jsonrpc": "2.0", "id": rid, "result": result})
     if rid is None:
         return web.Response(status=202)

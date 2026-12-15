@@ -37,7 +37,7 @@ async def test_turns_summary_and_conversation_id_reach_one_email(stack):
     assert "Summary\nRiley wants a deck estimate; call back after 5 PM." in text
     assert "Caller: Hi, it's Riley about the deck estimate." in text
     assert text.count("about the deck estimate") == 1
-    assert "Agent: Hi, you've reached Bryson's line." in text
+    assert "CallCatch: Hi, you've reached Bryson's line." in text
     assert "xAI conversation: conv_TEST-0001" in text
     assert "written by the phone agent" in text
     # Masked by default: the spoken number in a turn shows last 4 only.

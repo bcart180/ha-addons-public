@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.3 — 2026-12-14
+
+- **Unknown tool arguments are ignored instead of failing the call.**  On a live test call (2026-12-14 21:11 ET) the phone agent's first `request_callback` carried an argument the schema does not list.  The tool answered `unknown-argument`, and the agent stalled and said "Trying again with the right fields" to the caller.  Extra keys are now dropped and never stored, logged or forwarded.  Every listed argument is still checked as strictly as before.  A call with more than 24 keys is still refused (`bad-arguments`).  The log line counts the dropped keys (`ignored=N`) but never names them.
+- No option, port or permission change.
+
 ## 0.2.2 — 2026-11-24
 
 - **Telnyx CNAM passthrough.**  A reduced call event may include `from_display` when Telnyx sent a caller name (`caller_id_name`, `from_display_name`, or a `from.display_name` object).  A name that looks like a number is dropped.  The name is never logged; the caller is still logged as last-4 only.  The allowlist, signature checks, and other reduced fields are unchanged.

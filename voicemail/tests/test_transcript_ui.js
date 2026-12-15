@@ -131,7 +131,7 @@ api.renderTranscript(box, "Summary: Call 4 4 3 4 2 1 5 9 9 3 <b>back</b>\nTransc
 const classes = (n) => n.className.split(" ");
 eq(box.findAll((n) => n.className === "t-summary").length, 1, "one summary card");
 eq(box.findAll((n) => classes(n).includes("t-turn")).map((n) => n.className), ["t-turn assistant", "t-turn caller"], "turn blocks");
-eq(box.findAll((n) => n.className === "t-who").map((n) => n.textContent), ["Assistant", "Caller"], "speaker pills");
+eq(box.findAll((n) => n.className === "t-who").map((n) => n.textContent), ["CallCatch", "Caller"], "speaker pills");
 eq(box.findAll((n) => n.className === "t-pill").map((n) => n.textContent), ["Summary"], "summary pill");
 const links = box.findAll((n) => n.tag === "a");
 eq(links.map((a) => a.href), ["tel:+14434215993", "tel:+14434215993"], "tel links are digits only");

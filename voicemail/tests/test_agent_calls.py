@@ -142,7 +142,7 @@ async def test_agent_final_sends_immediately_without_hook(mod):
         assert set(jobs) == {f"email:{ref}", f"push:{ref}"}
         assert "Callback requested." in jobs[f"push:{ref}"]["payload"]["message"]
         text = jobs[f"email:{ref}"]["payload"]["text"]
-        assert "Number ending 0142" in text and "0143" in text and "555-0143" not in text and "Caller hung up early" not in text  # M1 default
+        assert "(•••) •••-0142" in text and "0143" in text and "555-0143" not in text and "Caller hung up early" not in text  # M1 default
         item = mod.ensure_runtime(app).get("pa-" + ref.lower())
         assert item["callback_status"] == "pending" and item["last_actor"] == "agent"
         # Duplicate final: nothing new.
