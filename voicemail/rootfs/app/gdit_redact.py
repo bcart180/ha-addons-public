@@ -1,10 +1,11 @@
-"""Redaction for the GDIT work notice (0.8.11).
+"""Redaction for the GDIT work notice (0.8.11, synopsis 0.9.5).
 
-The notice carries a caller label, the time, whether a voicemail was left, and
-one short neutral sentence about the call's purpose.  Everything caller-supplied
-passes through here, and the sender runs the same checks again on the finished
-text (defense in depth).  When nothing safe is left the purpose is
-``FALLBACK_PURPOSE``.  Full transcripts never go to GDIT.
+The notice carries a caller label, the callback number (added outside this
+module), the time, whether a voicemail was left, and one short neutral synopsis
+of at most 160 characters.  Everything caller-supplied passes through here, and
+the sender runs the same checks again on the finished text (defense in depth).
+When nothing safe is left the synopsis is FALLBACK_PURPOSE.  Full transcripts
+never go to GDIT.
 
 Deny-list by design: a clause that mentions family, health or VA matters, the
 home address, money or accounts, or classified or government work is dropped
@@ -15,8 +16,8 @@ from __future__ import annotations
 
 import re
 
-FALLBACK_PURPOSE = "Personal call; see Proton."
-PURPOSE_MAX = 140
+FALLBACK_PURPOSE = "Personal call; details withheld."
+PURPOSE_MAX = 160  # 0.9.5: whole synopsis incl. the closing period
 LABEL_MAX = 40
 
 _FAMILY = (
@@ -142,7 +143,13 @@ def safe_purpose(*sources: str) -> str:
 
 
 def _finish(text: str) -> str:
-    t = _clean(text)[:PURPOSE_MAX].rstrip(" ,;:-")
+    t = _clean(text)
+    room = PURPOSE_MAX - 1  # leave room for the closing period
+    if len(t) > room:
+        cut = t[:room]
+        space = cut.rfind(" ")
+        t = cut[:space] if space >= room // 2 else cut  # cut at a word, not mid-word
+    t = t.rstrip(" ,;:-")
     if not t:
         return FALLBACK_PURPOSE
     t = t[0].upper() + t[1:]
@@ -154,12 +161,28 @@ def purpose_is_safe(text: str) -> bool:
     t = _clean(text)
     if t == FALLBACK_PURPOSE:
         return True
-    return configured() and bool(t) and len(t) <= PURPOSE_MAX + 1 and t[-1] in ".!?" and not unsafe(t[:-1])
+    return configured() and bool(t) and len(t) <= PURPOSE_MAX and t[-1] in ".!?" and not unsafe(t[:-1])
+
+
+_FAMILY_WORDS = re.compile(r"\b(?:%s)\b" % _FAMILY, re.I)
+
+
+def is_family_caller(name: str) -> bool:
+    """True when the caller's name is a family relationship word or on the private deny-list.
+
+    The private list also holds the home street, city and bank names, which a caller
+    name will not be, so a private-list hit on the name is treated as family.
+    False while the private list is not loaded: the caller then reads "unknown caller".
+    """
+    n = _clean(name)
+    if not configured() or not n:
+        return False
+    return bool(_PRIVATE.search(n) or _FAMILY_WORDS.search(n))
 
 
 def label_is_safe(text: str) -> bool:
     t = _clean(text)
-    if t in ("unknown caller",):
+    if t in ("unknown caller", "Family member"):
         return True
     m = re.fullmatch(r"number ending \d{4}", t)
     if m:

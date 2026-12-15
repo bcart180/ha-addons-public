@@ -26,8 +26,8 @@ FAKE_ROW = {
     ),
     "fields": {
         "caller_name": "Jordan Hale",
-        "caller_id": "+15550104472",
-        "callback_number": "+15550104472",
+        "caller_id": "+15550100142",
+        "callback_number": "+15550100142",
     },
     "notes": [],
 }
@@ -47,7 +47,7 @@ def test_header_and_transcript_and_link():
         panel_base_url="http://ha.home.arpa:8123",
     )
     text, html = mail["text"], mail["html"]
-    assert "Jordan Hale" in text and "(•••) •••-4472" in text
+    assert "Jordan Hale" in text and "(•••) •••-0142" in text
     assert "Early hangup: No" in text
     assert "42 seconds" in text
     assert "Tue Nov 24, 17:15 ET" in text
@@ -59,7 +59,7 @@ def test_header_and_transcript_and_link():
     assert "It is not attached to this email." in text
     assert "http://ha.home.arpa:8123/hassio/ingress/a1d3bd4b_voicemail#CC-EXAMPLE" in text
     assert 'background:#000000' in html and "#3E6AE1" in html
-    assert "555-010-4472" not in text and "5550104472" not in html
+    assert "555-010-0142" not in text and "5550100142" not in html
     assert "(hung up early)" not in mail["subject"]
 
 
@@ -95,7 +95,7 @@ def test_cnam_name_is_marked_caller_id():
         "fields": {
             "caller_name": "Pat Testcaller",
             "caller_name_source": "cnam",
-            "caller_id": "+15550104472",
+            "caller_id": "+15550100142",
         },
         "transcript": "unlabeled speech",
     }
@@ -129,4 +129,4 @@ def test_unknown_caller_html_shows_last4_once():
     # Named callers still get a last-4 subline.
     named = notify_render.email(FAKE_ROW, ["callcatch-test@proton.me"], "callcatch-test@agentmail.to", include_number=False)
     assert "Jordan Hale" in named["html"]
-    assert named["html"].count('font-size:14px">(•••) •••-4472</p>') == 1
+    assert named["html"].count('font-size:14px">(•••) •••-0142</p>') == 1

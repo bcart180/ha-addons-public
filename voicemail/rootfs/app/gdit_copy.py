@@ -1,11 +1,11 @@
-"""Optional content-free GDIT presence notice (0.8.8).
+"""Optional GDIT work notice (0.8.8, redacted 0.8.11, callback number 0.9.5).
 
-Off unless ``gdit_work_copy`` is on.  A notice is considered only after the
-Proton notice (sent, or would-send while dry_run is on), and only when
-``person.bryson`` is in the Home Assistant Work zone (``zone.work``).  The
-body is content-free: missed call, voicemail left yes/no, and the 24-hour
-ET time.  No name, number, transcript, audio, or link.  The redacted
-transcript copy path is retired.  Logs are reason codes only; names,
+Off unless gdit_work_copy is on.  A notice is considered for every call that
+is finalized while person.bryson is in the Home Assistant Work zone (zone.work).
+0.9.5: it no longer waits for, or depends on, the Proton email, so a blocked
+Proton route cannot silence it.  The body is the caller's name, the full
+callback number, the 24-hour ET time, voicemail left yes/no and a short neutral
+synopsis.  No transcript, audio, or link.  Logs are reason codes only; names,
 numbers, and the work address are never logged.
 """
 from __future__ import annotations
@@ -27,7 +27,6 @@ GDIT_STALE_S = 15 * 60
 REASONS = frozenset({
     "ok",
     "disabled",
-    "no_proton",
     "work_unknown",
     "not_at_work",
     "dry_run",
@@ -74,17 +73,9 @@ def work_gate(enabled: bool, state: str | None, zone_persons: object | None) -> 
     return "not_at_work"
 
 
-def decide(enabled: bool, proton: str, state: str | None,
-           zone_persons: object | None) -> str:
-    """Pick the single reason code for a GDIT notice attempt."""
-    if proton not in ("sent", "would-send"):
-        return "no_proton"
-    gate = work_gate(enabled, state, zone_persons)
-    if gate != "ok":
-        return gate
-    if proton == "would-send":
-        return "dry_run"
-    return "ok"
+def decide(enabled: bool, state: str | None, zone_persons: object | None) -> str:
+    """The single reason code for a GDIT notice attempt (0.9.5: no Proton input)."""
+    return work_gate(enabled, state, zone_persons)
 
 
 def job_is_stale(job: dict | None, now: float | None = None) -> bool:

@@ -216,6 +216,20 @@ def masked_number_display(num: Any) -> str:
     return f"(•••) •••-{d[-4:]}" if len(d) >= 4 else ""
 
 
+def full_number_display(*numbers: Any) -> str:
+    """0.9.5: the first valid US number among numbers, as (XXX) XXX-XXXX, else "".
+
+    For the GDIT notice only (and the HA admin view); every other surface keeps
+    last-4.  Masked values, short values and non-NANP values give ""."""
+    for num in numbers:
+        d = digits(strip_format(num))
+        if len(d) == 11 and d.startswith("1"):
+            d = d[1:]
+        if len(d) == 10 and d[0] not in "01" and d[3] not in "01":
+            return pretty_number(d)
+    return ""
+
+
 def format_phone_runs(text: Any) -> str:
     """Every 10-digit US number (or 11 with a leading 1) in text as (XXX) XXX-XXXX.
 
