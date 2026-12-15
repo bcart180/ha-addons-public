@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.7 — 2026-12-14
+
+Security Audit lows from the 0.9.6 gate, and Chief of Staff decision D-A.  gdit_work_copy stays off.
+
+- **The GDIT notice has no synopsis (CoS decision D-A, 2026-12-14).**  It now carries only who called (the caller's name, "unknown caller", or "Family member"), the full callback number, the time, whether a voicemail was left, and one fixed line: "Missed call. Details are in CallCatch at home."  Nothing the caller said, no reason, summary or transcript, is read to build it.  A family caller still reads "Family member" with "Callback: not provided".  The sender rebuilds the plain text and the HTML from the parsed fields and requires an exact match to this shape.
+- **Relay host check (SA L-1).**  The relay URL must now be a private LAN address or a .home.arpa / .local name.  Loopback, 0.0.0.0/8, link-local, multicast and reserved addresses are refused.
+- **Stricter word filter (SA L-2).**  The shared caller-text filter now also catches dotted acronyms (P.T.S.D.), hyphen splits (re-hab), money shorthand (5k, 401k), common drug names, and legal or personal-event words (DUI, arrest, funeral and others).  It is tested on the text, on a squashed copy (dots and hyphens joined) and on a fully squashed copy (punctuation and spaces removed) against a short list of long tokens.  The GDIT notice no longer uses it for a synopsis.
+- **Failed work notices are visible.**  A GDIT notice that dies, is refused (for example a certificate pin mismatch) or is dropped unsent raises one HA persistent notification, replaced by the latest failure and cleared by the next successful send.  It shows only the CallCatch ref and a short code: no caller, number, summary, host or token.  Leaving work or aging out is not reported as a fault.
+- No permission, port, email-route or Telnyx change.
+
 ## 0.9.6 — 2026-12-14
 
 Security Audit conditions on the GDIT notice (PR #92 gate) and the Rule 7 transport decision.  gdit_work_copy stays off.

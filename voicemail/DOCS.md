@@ -424,9 +424,9 @@ The notice goes only to a single exact-address pin kept in code (one constant).
 The address is not listed here.  The relay pins the same address on its side.
 mail_to still accepts only proton.me and protonmail.com.
 
-### Template (0.9.6)
+### Template (0.9.7)
 
-The body carries only:
+There is no synopsis (Chief of Staff decision D-A, 2026-12-14).  The body carries only:
 
 - Call from {name}: the caller's plain name, unknown caller when the name is
   missing, unusual, or would be redacted, or Family member when the caller is
@@ -435,26 +435,29 @@ The body carries only:
   A Family member notice always reads not provided
 - Time: 24-hour America/New_York, for example Tue Nov 24, 17:15 ET
 - Voicemail left: Yes or No (the same recording rule as the Proton notice)
-- Summary: one short neutral sentence from what the caller said, at most 160
-  characters and cut at a word, or Personal call; details withheld. when anything
-  is doubtful
+- One fixed line: Missed call. Details are in CallCatch at home.
 
-The subject is Call from {name} at {time} ET and never carries the number.  The
-full number appears once in the plain-text part and once in the HTML part of the
-message (correction to the 0.9.5 note, which said HTML only), and nowhere else:
-not in the subject, logs, events, sensors or the push.
+Nothing the caller said is read to build it: not the reason, the summary or the
+transcript.  The subject is Call from {name} at {time} ET and never carries the
+number.  The full number appears once in the plain-text part and once in the HTML
+part of the message, and nowhere else: not in the subject, logs, events, sensors
+or the push.  The sender rebuilds the plain text and the HTML from the parsed
+fields and refuses a message that is not exactly this shape.  A synthetic notice is
+marked TEST:.
 
-The summary is a deny-list with fixed stems: any family, health, VA, mental-health,
-legal, address, money or classified or government word, any stem or plural of the
-ones listed (for example alcohol, rehab, meds, Rx, psychiatric, ketamine, TMS,
-V.A., cash, rent), any run of four or more digits or spelled-out digits, any
-email address, link or street, any non-ASCII letter (text is first normalized with
-NFKC and invisible characters are removed), or any word on the private list makes
-the whole summary the fixed line.  There is no clause salvage.  When the name line
-is Family member or unknown caller and a name token of the caller appears in the
-summary, it is the fixed line too.  The sender rebuilds the HTML from the parsed
-fields and refuses a message whose HTML differs, and it re-runs every check above.
-A synthetic notice is marked TEST:.
+The shared caller-text filter (safe_purpose, kept for other short caller text) is a
+deny-list with fixed stems: family, health, VA, mental-health, legal, address, money
+and classified or government words, stems and plurals (alcohol, rehab, meds, Rx,
+psychiatric, ketamine, TMS, V.A., cash, rent), dotted acronyms (P.T.S.D.), hyphen
+splits (re-hab), money shorthand (5k, 401k), drug names, DUI, arrest and funeral,
+runs of four or more digits or spelled-out digits, emails, links, streets, any
+non-ASCII letter, and the private list.  Text is normalized (NFKC, invisible
+characters removed) and also tested squashed.  One unsafe sentence in any source
+gives the fixed fallback line.
+
+A failed work notice (dead, refused, or dropped unsent) raises one HA persistent
+notification with the CallCatch ref and a short code, replaced by the latest failure
+and cleared by the next successful send.  No caller, number, summary, host or token.
 
 The private words (family and other personal names and nicknames, the home street
 and city, bank names, doctor and VA provider names) are not in the repository.

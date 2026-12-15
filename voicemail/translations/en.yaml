@@ -211,7 +211,7 @@ configuration:
       Comma-separated private words kept out of the GDIT notice: family and
       other personal names and nicknames, the home street and city, bank names,
       doctor and VA provider names.  Whole-word, any case.  Empty means the
-      GDIT notice shows only the number and "Personal call; details withheld."
+      GDIT notice shows every caller as unknown caller (names are withheld).
       Never put these words in the repo.
   gdit_relay_url:
     name: GDIT relay URL (Mac mini)
@@ -234,14 +234,13 @@ configuration:
   gdit_work_copy:
     name: GDIT work presence notice
     description: >-
-      Off (default).  When on, a short call notice (caller name or Family
-      member, the callback number, the 24-hour ET time, voicemail left yes or
-      no, and one neutral summary of at most 160 characters; no transcript,
-      audio, or link) is queued for the pinned work address while person.bryson
-      is in the Work zone.  It leaves only through the Mac mini Proton relay,
-      never AgentMail.  A family caller shows "Callback: not provided".  Unknown
-      or unavailable person state sends nothing.  Still honors the notify
-      dry-run switch.
+      Off (default).  When on, a short call notice (caller name, unknown caller
+      or Family member, the callback number, the 24-hour ET time, voicemail left
+      yes or no, and one fixed line; no synopsis, transcript, audio, or link) is
+      queued for the pinned work address while person.bryson is in the Work
+      zone.  It leaves only through the Mac mini Proton relay, never AgentMail.
+      A family caller shows "Callback: not provided".  Unknown or unavailable
+      person state sends nothing.  Still honors the notify dry-run switch.
   panel_base_url:
     name: Panel link base URL
     description: >-

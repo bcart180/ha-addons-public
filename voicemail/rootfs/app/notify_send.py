@@ -183,14 +183,13 @@ def build_agentmail_body(payload: dict, recipient: str) -> dict | None:
 
 
 def gdit_notice_is_clean(subject: str, text: str, html: str) -> bool:
-    """True only for the pinned work notice (0.8.11, 0.9.5, 0.9.6).
+    """True only for the pinned work notice (0.8.11, 0.9.7).
 
     Shape: caller label, callback number as (XXX) XXX-XXXX or "not provided", time,
-    voicemail yes/no, one synopsis of at most 160 characters.  The label and synopsis
-    are re-checked against gdit_redact.  0.9.6 (SA L-3): the HTML is rebuilt from the
-    parsed fields by the same builder and must equal what was given, so the HTML
-    cannot say anything the plain text does not.  A "Family member" notice must read
-    "Callback: not provided".  No second number, link, address or transcript can ride along."""
+    voicemail yes/no, then the one fixed line (notify_render.GDIT_NOTE).  There is no
+    synopsis (0.9.7).  The HTML is rebuilt from the parsed fields by the same builder and
+    must equal what was given.  A "Family member" notice must read "Callback: not provided".
+    No second number, link, address or transcript can ride along."""
     import re
 
     import gdit_redact
@@ -200,22 +199,22 @@ def gdit_notice_is_clean(subject: str, text: str, html: str) -> bool:
         r"(?P<prefix>TEST: )?Call from (?P<label>[^\n]{1,60})\n\n"
         r"Callback: (?P<num>\(\d{3}\) \d{3}-\d{4}|not provided)\n\n"
         r"Time: (?P<when>[A-Za-z]{3} [A-Za-z]{3} \d{1,2}, [0-2]\d:[0-5]\d ET)\n\n"
-        r"Voicemail left: (?P<left>Yes|No)\n\nSummary: (?P<purpose>[^\n]{1,160})",
+        r"Voicemail left: (?P<left>Yes|No)\n\n" + re.escape(notify_render.GDIT_NOTE),
         text,
     )
     if not m:
         return False
-    label, purpose, num = m.group("label"), m.group("purpose"), m.group("num")
+    label, num = m.group("label"), m.group("num")
     prefix = m.group("prefix") or ""
     if num != "not provided" and (num[1] in "01" or num[6] in "01" or html.count(num) != 1):
         return False
     if label == "Family member" and num != "not provided":
         return False
-    if not gdit_redact.label_is_safe(label) or not gdit_redact.purpose_is_safe(purpose):
+    if not gdit_redact.label_is_safe(label):
         return False
     if not re.fullmatch(re.escape(prefix) + r"Call from " + re.escape(label) + r" at [0-2]\d:[0-5]\d ET", subject):
         return False
-    expected = notify_render.gdit_html(label, num, m.group("when"), m.group("left"), purpose, prefix)
+    expected = notify_render.gdit_html(label, num, m.group("when"), m.group("left"), prefix)
     if html != expected:
         return False
     lowered = html.lower()

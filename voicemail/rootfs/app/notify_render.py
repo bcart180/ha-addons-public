@@ -446,16 +446,20 @@ def voicemail_left_label(row: dict) -> str:
     return "Yes" if gdit_copy.voicemail_left(row) else "No"
 
 
-def gdit_text(label: str, number: str, when: str, left: str, purpose: str, prefix: str = "") -> str:
+# 0.9.7 (CoS decision D-A, 2026-12-14): the GDIT notice carries no synopsis at all.  One fixed
+# line takes its place.  Nothing the caller said (reason, summary, transcript) is ever read.
+GDIT_NOTE = "Missed call. Details are in CallCatch at home."
+
+
+def gdit_text(label: str, number: str, when: str, left: str, prefix: str = "") -> str:
     """The plain-text body.  The sender rebuilds this and the HTML from the parsed fields."""
     return (f"{prefix}Call from {label}\n\nCallback: {number}\n\nTime: {when}\n\n"
-            f"Voicemail left: {left}\n\nSummary: {purpose}")
+            f"Voicemail left: {left}\n\n{GDIT_NOTE}")
 
 
-def gdit_html(label: str, number: str, when: str, left: str, purpose: str, prefix: str = "") -> str:
-    """The HTML body, built only from the five fields (0.9.6: the sender rebuilds it and must match)."""
-    safe_label_h, safe_left, safe_when, safe_purpose_h, safe_number = (
-        html.escape(x) for x in (label, left, when, purpose, number))
+def gdit_html(label: str, number: str, when: str, left: str, prefix: str = "") -> str:
+    """The HTML body, built only from the four fields and the fixed line (the sender rebuilds it and must match)."""
+    safe_label_h, safe_left, safe_when, safe_number = (html.escape(x) for x in (label, left, when, number))
     return (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1"></head>'
@@ -466,19 +470,18 @@ def gdit_html(label: str, number: str, when: str, left: str, purpose: str, prefi
         f'<p style="margin:0 0 14px;font-size:16px;line-height:1.45">Callback: {safe_number}</p>'
         f'<p style="margin:0 0 14px;font-size:16px;line-height:1.45">Time: {safe_when}</p>'
         f'<p style="margin:0 0 14px;font-size:16px;line-height:1.45">Voicemail left: {safe_left}</p>'
-        f'<p style="margin:0;font-size:16px;line-height:1.45">Summary: {safe_purpose_h}</p>'
+        f'<p style="margin:0;font-size:16px;line-height:1.45">{html.escape(GDIT_NOTE)}</p>'
         "</div></body></html>"
     )
 
 
 def gdit_email(row: dict, test: bool = False) -> dict:
-    """Work notice (0.8.11, 0.9.5, 0.9.6): caller name, the full callback number as
-    (XXX) XXX-XXXX, the time, voicemail yes/no and one neutral synopsis of at most
-    160 characters.  The full number appears here (plain text and HTML, once each)
-    and in the HA admin view only.  A family caller reads "Family member" with
-    "Callback: not provided".  No transcript, audio, or link.  Family, health, VA,
-    address, money and classified or government text is dropped (gdit_redact).
-    test marks a synthetic notice with a TEST prefix."""
+    """Work notice (0.8.11, 0.9.7): who called (caller name, "unknown caller" or "Family member"),
+    the full callback number as (XXX) XXX-XXXX, the time, voicemail yes/no and ONE FIXED LINE.
+    No synopsis: nothing the caller said (reason, summary, transcript) is read here.  The full
+    number appears once in the plain text and once in the HTML, and in the HA admin view only.
+    A family caller reads "Family member" with "Callback: not provided".  test marks a synthetic
+    notice with a TEST prefix."""
     import gdit_redact
     from gdit_copy import GDIT_RECIPIENT
 
@@ -492,17 +495,14 @@ def gdit_email(row: dict, test: bool = False) -> dict:
         label = "Family member"  # the notice is still sent; the name never appears
     number = call_summary.full_number_display(f.get("callback_number"), f.get("caller_id")) or "not provided"
     if family:
-        number = "not provided"  # 0.9.6: no family number goes to GDIT, in either body part
-    purpose = gdit_redact.safe_purpose(f.get("reason") or "", row.get("summary") or "")
-    if label in ("Family member", "unknown caller") and gdit_redact.mentions_name(purpose, caller_name):
-        purpose = gdit_redact.FALLBACK_PURPOSE  # L-1: a hidden name must not show up in the synopsis
+        number = "not provided"  # no family number goes to GDIT, in either body part
     when_short = time_et_short(row.get("created_at") or 0)
     when = when_et(row.get("created_at") or 0)
     left = voicemail_left_label(row)
     prefix = "TEST: " if test else ""
     subject = f"{prefix}Call from {label} at {when_short}"[:SUBJECT_MAX]
-    text = gdit_text(label, number, when, left, purpose, prefix)
-    body_html = gdit_html(label, number, when, left, purpose, prefix)
+    text = gdit_text(label, number, when, left, prefix)
+    body_html = gdit_html(label, number, when, left, prefix)
     ref = str(row.get("ref") or "")
     return {
         "id": f"callcatch-gdit-{ref}",

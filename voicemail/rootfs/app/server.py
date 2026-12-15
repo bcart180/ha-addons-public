@@ -49,7 +49,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.9.6"
+VERSION = "0.9.7"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -2660,6 +2660,44 @@ async def email_failed_alert(app: web.Application, rec: dict) -> None:
         log.error("notify email alert %s", type(exc).__name__)
 
 
+GDIT_ALERT_ID = "callcatch_gdit_notice_failed"
+
+
+async def gdit_failure_alert(app: web.Application, ref: str, code: str) -> None:
+    """0.9.7: a GDIT notice that did not go out (relay down, pin mismatch, refused, dropped) is visible.
+
+    One HA persistent notification, replaced by the latest failure.  Only the CallCatch ref and a short
+    code: no caller, number, summary, host, token or address.  Cleared by the next successful send."""
+    ref = ref if notify_send.REF_RE.fullmatch(ref or "") else "a call"
+    code = re.sub(r"[^a-z0-9_-]", "", str(code or "not-sent").lower())[:40] or "not-sent"
+    if code in ("not_at_work", "stale"):
+        log.info("gdit notice closed code=%s", code)  # he left work, or it aged out: not a fault
+        return
+    log.warning("gdit notice failed code=%s", code)
+    session = _box(app).get("session")
+    if session is None:
+        return
+    try:
+        await ha_call_service(session, "persistent_notification", "create", {
+            "notification_id": GDIT_ALERT_ID,
+            "title": "CallCatch: work notice not sent",
+            "message": (f"The GDIT work notice for {ref} was not sent (code {code}).  It will not be retried.  "
+                        f"The call is in the CallCatch panel.  Check the Mac mini relay if this repeats."),
+        })
+    except Exception as exc:  # noqa: BLE001 - the warning above already fired
+        log.warning("gdit alert %s", type(exc).__name__)
+
+
+async def gdit_failure_clear(app: web.Application) -> None:
+    session = _box(app).get("session")
+    if session is None:
+        return
+    try:
+        await ha_call_service(session, "persistent_notification", "dismiss", {"notification_id": GDIT_ALERT_ID})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("gdit alert clear %s", type(exc).__name__)
+
+
 def expire_stale_gdit(outbox: "notify_outbox.Outbox", now: float | None = None) -> list[str]:
     """Close pending GDIT jobs older than the stale window, whatever the gate or relay state.
 
@@ -2672,8 +2710,10 @@ def expire_stale_gdit(outbox: "notify_outbox.Outbox", now: float | None = None) 
 
 async def agent_tick(app: web.Application) -> None:
     calls, outbox = ensure_agent(app)
-    for _jid in expire_stale_gdit(outbox):
+    for jid in expire_stale_gdit(outbox):
         log.info("gdit drop reason=stale")
+        job = outbox.get(jid) or {}
+        await gdit_failure_alert(app, str(job.get("ref") or ""), str(job.get("last_code") or "") or "not-sent")
     for row in calls.sweep(AGENT_INACTIVITY_S, HOOK_EXPECTED, HOOK_GRACE_S,
                            recording_hold=CAPTURE_ON, recording_grace_s=RECORDING_GRACE_S):
         await deliver_final(app, row)
@@ -2705,11 +2745,14 @@ async def agent_tick(app: web.Application) -> None:
     for rec in await outbox.pump_once(senders):
         if rec.get("kind") == "gdit" and rec.get("status") == "sent":
             log.info("gdit sent reason=sent")
+            await gdit_failure_clear(app)
         elif rec.get("status") != "sent":
             log.warning("notify %s attempt=%s code=%s status=%s", rec.get("kind"), rec.get("attempts"),
                         rec.get("last_code"), rec.get("status"))
             if rec.get("kind") == "email" and rec.get("status") == "dead":
                 await email_failed_alert(app, rec)
+            if rec.get("kind") == "gdit" and rec.get("status") == "dead":
+                await gdit_failure_alert(app, str(rec.get("ref") or ""), str(rec.get("last_code") or ""))
 
 
 async def index(_request: web.Request) -> web.Response:

@@ -22,8 +22,8 @@ GDIT address, and send from the Proton Bridge account.  CallCatch pins the same 
 in code and refuses a body that names any other.
 
 Transport rules (fail closed):
-* https only, to a private IPv4 literal (RFC 1918 / loopback) or a *.home.arpa / *.local
-  name.  Never a public host.
+* https only, to a private LAN IPv4 literal (RFC 1918; never loopback, 0.0.0.0/8, link-local,
+  multicast or reserved) or a *.home.arpa / *.local name.  Never a public host.
 * The relay certificate is verified by an exact SHA-256 pin of its DER certificate.
 * The token, URL, body and response text are never logged or returned; senders return a
   short code only.
@@ -33,6 +33,7 @@ Transport rules (fail closed):
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
@@ -47,6 +48,20 @@ PATH = "/v1/gdit-notice"
 TOKEN_RE = re.compile(r"^[A-Za-z0-9._~\-]{32,128}$")
 TIMEOUT = aiohttp.ClientTimeout(total=20)
 NOT_CONFIGURED = "relay-not-configured"
+
+
+def relay_host_allowed(host: str, base_allowed=smtp_send.host_allowed) -> bool:
+    """0.9.7 (SA L-1): the relay is a different machine on the LAN.  Refuse loopback (the add-on's own
+    container), 0.0.0.0/8, link-local, multicast and reserved ranges on top of the SMTP host rules.
+    A *.home.arpa / *.local name passes here; the certificate pin is the trust anchor for names."""
+    if not base_allowed(host):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return (ip.is_private and not ip.is_loopback and not ip.is_unspecified and not ip.is_link_local
+            and not ip.is_reserved and not ip.is_multicast and ip not in ipaddress.ip_network("0.0.0.0/8"))
 
 
 def parse_url(raw: Any) -> tuple[str, int] | None:
@@ -64,7 +79,7 @@ def parse_url(raw: Any) -> tuple[str, int] | None:
     if parts.path not in ("", "/"):
         return None
     host = (parts.hostname or "").lower()
-    if not smtp_send.host_allowed(host) or not 1 <= port <= 65535:
+    if not relay_host_allowed(host) or not 1 <= port <= 65535:
         return None
     return host, port
 
