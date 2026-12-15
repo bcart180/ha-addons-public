@@ -1,4 +1,293 @@
-[... earlier output omitted: 290 lines, 15261 characters dropped from the start ...]
+"""GDIT work notice (0.8.8, 0.9.7): zone gate, callback number, redacted synopsis, pins, independent of Proton.
+
+Fake data only: 555-01xx numbers and invented names.
+"""
+from __future__ import annotations
+
+import logging
+import pathlib
+import sys
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from test_trust import _load
+
+ROOT = pathlib.Path(__file__).resolve().parents[1] / "rootfs" / "app"
+sys.path.insert(0, str(ROOT))
+
+import call_summary  # noqa: E402
+import gdit_copy  # noqa: E402
+import gdit_redact  # noqa: E402
+import gdit_relay  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _private_words():
+    """Synthetic private deny-list (the real one lives in the add-on option, never in the repo)."""
+    gdit_redact.set_private_words("Zed, Anaya, Rowan, Pinecrest")
+    yield
+    gdit_redact.set_private_words("")
+import notify_outbox  # noqa: E402
+import notify_render  # noqa: E402
+import notify_send  # noqa: E402
+
+AGENT = "agent-token-555-" + "x" * 24
+TS = 1_795_558_500  # 2026-11-24 17:15:00 America/New_York
+REF = "CC-G0T01"
+CALLER = "+15555550142"
+IN_ZONE = [gdit_copy.WORK_PERSON]
+RELAY_CFG = gdit_relay.Config("https://10.0.0.5:8443", "t" * 40, "ab" * 32)
+
+
+def _row(**extra) -> dict:
+    row = {
+        "ref": REF,
+        "created_at": TS,
+        "duration_s": 42,
+        "hung_up_early": False,
+        "has_audio": True,
+        "summary": "Jordan asked if Saturday afternoon still works for pickup.",
+        "transcript": "Caller: Hi, this is Jordan Hale.  Can I come by after 3?",
+        "fields": {
+            "caller_name": "Jordan Hale",
+            "caller_name_source": "contact",
+            "caller_id": CALLER,
+            "callback_number": CALLER,
+        },
+        "notes": [],
+    }
+    fields = dict(row["fields"])
+    if "fields" in extra:
+        fields.update(extra.pop("fields"))
+    row.update(extra)
+    row["fields"] = fields
+    return row
+
+
+def test_work_gate_only_work_zone():
+    assert gdit_copy.work_gate(False, "Work", IN_ZONE) == "disabled"
+    assert gdit_copy.work_gate(True, "Work", IN_ZONE) == "ok"
+    assert gdit_copy.work_gate(True, "work", IN_ZONE) == "ok"
+    assert gdit_copy.work_gate(True, "WORK", IN_ZONE) == "ok"
+    assert gdit_copy.work_gate(True, "home", IN_ZONE) == "not_at_work"
+    assert gdit_copy.work_gate(True, "not_home", []) == "not_at_work"
+    assert gdit_copy.work_gate(True, "on", []) == "not_at_work"
+    for state in (None, "unknown", "unavailable", "", "none"):
+        assert gdit_copy.work_gate(True, state, IN_ZONE) == "work_unknown", state
+
+
+def test_work_gate_requires_zone_work_persons():
+    assert gdit_copy.WORK_ZONE_ID == "zone.work"
+    # A second zone also named Work: person state matches, but zone.work is empty.
+    assert gdit_copy.work_gate(True, "Work", []) == "not_at_work"
+    assert gdit_copy.work_gate(True, "Work", ["person.other"]) == "not_at_work"
+    assert gdit_copy.work_gate(True, "Work", None) == "work_unknown"
+    assert gdit_copy.work_gate(True, "Work", "person.bryson") == "work_unknown"
+    assert gdit_copy.work_gate(True, "Work", {"persons": IN_ZONE}) == "work_unknown"
+    # Entity id match is case-insensitive.
+    assert gdit_copy.work_gate(True, "Work", ["Person.Bryson"]) == "ok"
+
+
+def test_decide_is_the_work_gate_only():
+    assert gdit_copy.decide(False, "Work", IN_ZONE) == "disabled"
+    assert gdit_copy.decide(True, None, IN_ZONE) == "work_unknown"
+    assert gdit_copy.decide(True, "unavailable", IN_ZONE) == "work_unknown"
+    assert gdit_copy.decide(True, "home", []) == "not_at_work"
+    assert gdit_copy.decide(True, "Work", None) == "work_unknown"
+    assert gdit_copy.decide(True, "Work", []) == "not_at_work"
+    assert gdit_copy.decide(True, "Work", IN_ZONE) == "ok"
+    assert not hasattr(gdit_copy, "no_proton")
+    assert "no_proton" not in gdit_copy.REASONS
+
+
+def test_voicemail_left_uses_has_audio_rule_for_agent_rows():
+    agent = {
+        "ref": REF,
+        "created_at": TS,
+        "recording_file": "CC-G0T01.wav",
+        "verbatim_at": TS,
+    }
+    assert "has_audio" not in agent
+    assert notify_render._has_audio(agent) is True
+    assert gdit_copy.voicemail_left(agent) is True
+    assert notify_render.voicemail_left_label(agent) == "Yes"
+    mail = notify_render.gdit_email(agent)
+    assert "Voicemail left: Yes" in mail["text"]
+    assert "Voicemail left: Yes" in mail["html"]
+    assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
+
+    quiet = {"ref": REF, "created_at": TS, "recording_file": "", "verbatim_at": 0}
+    assert notify_render._has_audio(quiet) is False
+    assert gdit_copy.voicemail_left(quiet) is False
+    assert "Voicemail left: No" in notify_render.gdit_email(quiet)["text"]
+
+    assert gdit_copy.voicemail_left({"ref": REF, "verbatim_at": TS}) is True
+    assert gdit_copy.voicemail_left({"ref": REF, "recording_file": "CC-G0T01.wav"}) is True
+    assert gdit_copy.voicemail_left({"ref": REF, "has_audio": True}) is True
+    assert gdit_copy.voicemail_left({"ref": REF, "has_audio": False}) is False
+    assert gdit_copy.voicemail_left({}) is False
+    assert gdit_copy.voicemail_left(None) is False
+
+
+def test_notice_is_label_callback_time_voicemail_and_one_fixed_line():
+    mail = notify_render.gdit_email(_row(fields={"reason": "Wants to confirm pickup for Saturday afternoon."}))
+    assert mail["subject"] == "Call from Jordan Hale at 17:15 ET"
+    assert mail["text"] == ("Call from Jordan Hale\n\nCallback: (555) 555-0142\n\nTime: Tue Nov 24, 17:15 ET"
+                            "\n\nVoicemail left: Yes\n\nMissed call. Details are in CallCatch at home.")
+    assert notify_render.GDIT_NOTE == "Missed call. Details are in CallCatch at home."
+    assert "Callback: (555) 555-0142" in mail["html"] and notify_render.GDIT_NOTE in mail["html"]
+    assert "Time: Tue Nov 24, 17:15 ET" in mail["html"]
+    blob = mail["subject"] + mail["text"] + mail["html"]
+    assert "5550142" not in blob and "+1555" not in blob  # only the formatted number, once per body
+    assert mail["subject"].count("555") == 0  # the subject never carries the number
+    assert "summary" not in blob.lower() and "purpose" not in blob.lower()
+    assert "transcript" not in blob.lower()
+    assert "http" not in blob.lower() and "href=" not in blob.lower() and "tel:" not in blob.lower()
+    assert "proton" not in blob.lower()
+    assert "@" not in mail["text"] and "@" not in mail["html"]
+    assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
+    empty = notify_render.gdit_email(_row(has_audio=False, transcript="", summary="", fields={"reason": ""}))
+    assert "Voicemail left: No" in empty["text"]
+    assert empty["text"].endswith(notify_render.GDIT_NOTE)
+    assert notify_send.gdit_notice_is_clean(empty["subject"], empty["text"], empty["html"]) is True
+
+
+def test_callback_number_formats_and_falls_back():
+    assert call_summary.full_number_display("+15555550142") == "(555) 555-0142"
+    assert call_summary.full_number_display("555-555-0143") == "(555) 555-0143"
+    assert call_summary.full_number_display("(555) 555-0144") == "(555) 555-0144"
+    assert call_summary.full_number_display("", "+15555550145") == "(555) 555-0145"  # falls through to caller id
+    for bad in ("", None, "(•••) •••-0142", "0142", "anonymous", "+1555555", "+14155550142"[:-1] + "x", "+10005550142", "+15551550142"):
+        assert call_summary.full_number_display(bad) == "", bad
+    # A masked or missing number reads "not provided"; the notice still goes out.
+    row = _row(fields={"caller_id": "", "callback_number": "", "reason": "Wants a callback."})
+    mail = notify_render.gdit_email(row)
+    assert "Callback: not provided" in mail["text"]
+    assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
+
+
+def test_unknown_name_label_is_unknown_caller_and_number_has_its_own_line():
+    row = _row(fields={"caller_name": "", "caller_name_source": "", "reason": "Wants a quote."})
+    mail = notify_render.gdit_email(row)
+    assert mail["subject"] == "Call from unknown caller at 17:15 ET"
+    assert "Callback: (555) 555-0142" in mail["text"]
+    assert "number ending" not in mail["text"]
+
+
+def test_family_caller_reads_family_member_and_name_appears_nowhere():
+    for name, reason, summary in (
+        ("Rowan Howe", "Wants a quote.", ""),
+        ("rowan", "Rowan wants to confirm pickup on Saturday.", "Rowan asked about pickup."),
+        ("Mom", "Wants a callback.", ""),
+    ):
+        mail = notify_render.gdit_email(_row(fields={"caller_name": name, "reason": reason}, summary=summary))
+        blob = mail["subject"] + mail["text"] + mail["html"]
+        assert "rowan" not in blob.lower() and "mom" not in blob.lower(), name
+        assert mail["subject"] == "Call from Family member at 17:15 ET", name
+        assert mail["text"].startswith("Call from Family member\n\nCallback: not provided\n\nTime: Tue Nov 24, 17:15 ET")
+        assert "555" not in blob and "0142" not in blob, name  # no number in the text, the HTML or the subject
+        assert "Callback: not provided" in mail["html"]
+        assert "Voicemail left: Yes" in mail["text"] and mail["text"].endswith(notify_render.GDIT_NOTE)
+        assert "Call from Family member" in mail["html"]
+        assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
+    # What the family member said is never read, so their name cannot reach the notice that way either.
+    mail = notify_render.gdit_email(_row(fields={"caller_name": "Rowan", "reason": "Rowan wants to confirm pickup on Saturday."}, summary=""))
+    assert "Rowan" not in mail["text"] + mail["html"] and "pickup" not in mail["text"] + mail["html"]
+    # A withheld name that is not family stays "unknown caller" and still shows the number.
+    other = notify_render.gdit_email(_row(fields={"caller_name": "Dr Smith Office", "reason": "Wants a quote."}))
+    assert other["subject"] == "Call from unknown caller at 17:15 ET"
+    assert "Callback: (555) 555-0142" in other["text"]
+    # The sender refuses a Family member notice that carries a number.
+    fam = notify_render.gdit_email(_row(fields={"caller_name": "Rowan", "reason": "Wants a quote."}))
+    with_number = fam["text"].replace("Callback: not provided", "Callback: (555) 555-0142")
+    assert notify_send.gdit_notice_is_clean(fam["subject"], with_number, fam["html"]) is False
+    assert notify_send.gdit_notice_is_clean(
+        fam["subject"], with_number, fam["html"].replace("not provided", "(555) 555-0142")) is False
+    # While the private list is not loaded nobody is identified as family (fail closed).
+    gdit_redact.set_private_words("")
+    assert gdit_redact.is_family_caller("Rowan Howe") is False
+
+
+def test_shared_filter_keeps_its_160_cap_and_word_cut():
+    long = " ".join(["Wants to talk through the schedule for the delivery next week"] * 6)
+    out = gdit_redact.safe_purpose(long)
+    assert len(out) <= gdit_redact.PURPOSE_MAX == 160
+    assert out.endswith(".") and "  " not in out
+    assert not out[:-1].endswith(("Wan", "sched", "deliv"))  # no half word
+
+
+def test_sender_check_pins_the_callback_line():
+    mail = notify_render.gdit_email(_row(fields={"reason": "Wants a quote."}))
+    def ok(text, html=None):
+        return notify_send.gdit_notice_is_clean(mail["subject"], text, html or mail["html"])
+
+    assert ok(mail["text"]) is True
+    assert ok(mail["text"].replace("(555) 555-0142", "5555550142")) is False  # wrong format
+    assert ok(mail["text"].replace("(555) 555-0142", "(155) 555-0142")) is False  # not NANP
+    assert ok(mail["text"].replace("Callback: (555) 555-0142\n\n", "")) is False  # line missing
+    assert ok(mail["text"].replace("(555) 555-0142", "(555) 555-0199")) is False  # html disagrees
+    assert ok(mail["text"], mail["html"].replace("(555) 555-0142", "(555) 555-0142 (555) 555-0142")) is False
+    assert ok(mail["text"], mail["html"] + '<a href="https://x.example">x</a>') is False
+    assert ok(mail["text"] + "\n\nFull transcript: Caller: hi") is False
+
+
+def test_nothing_the_caller_said_reaches_the_gdit_payload():
+    """0.9.7 (CoS D-A): no reason, summary or transcript text is read, however harmless or harmful."""
+    marks = ("ZEBRAQUOKKA", "MARIGOLDVALE", "PELICANDRIFT")
+    row = _row(
+        summary=f"{marks[0]} wants a quote about the fence and the doctor",
+        transcript=f"Caller: {marks[1]} Zed has an appointment at 12 Pinecrest Way.  Assistant: ok",
+        fields={"caller_name": "Pat Testcaller", "reason": f"{marks[2]} Calling about the fence quote."},
+    )
+    row["turns"] = [{"speaker": "caller", "text": f"{marks[1]} hello"}]
+    row["notes"] = [{"text": f"{marks[0]} note"}]
+    mail = notify_render.gdit_email(row, test=True)
+    blob = repr(mail)
+    for mark in marks:
+        assert mark not in blob
+    for banned in ("fence", "quote", "doctor", "appointment", "Pinecrest", "Zed", "quote"):
+        assert banned not in blob, banned
+    assert mail["subject"] == "TEST: Call from Pat Testcaller at 17:15 ET"
+    assert mail["text"].endswith(notify_render.GDIT_NOTE)
+    assert set(mail) == {"id", "to", "from", "subject", "text", "html", "category"}
+    assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
+    # and the payload is the same whatever the caller said
+    other = notify_render.gdit_email(_row(summary="x", transcript="y", fields={"caller_name": "Pat Testcaller", "reason": "z"}), test=True)
+    assert other["text"] == mail["text"] and other["html"] == mail["html"] and other["subject"] == mail["subject"]
+
+
+def test_gdit_builders_never_read_caller_text():
+    import inspect
+
+    import ast
+    import textwrap
+
+    keys, names = set(), set()
+    for fn in (notify_render.gdit_email, notify_render.gdit_text, notify_render.gdit_html):
+        for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(fn)))):
+            if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "get":
+                keys.update(a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str))
+            if isinstance(node, ast.Name):
+                names.add(node.id)
+            if isinstance(node, ast.Attribute):
+                names.add(node.attr)
+    for field in ("reason", "summary", "transcript", "turns", "notes"):
+        assert field not in keys, field
+    for fn_name in ("safe_purpose", "mentions_name"):
+        assert fn_name not in names, fn_name
+    # a name-and-label check still guards the label
+    assert gdit_redact.safe_label("Rowan Howe", CALLER) == "number ending 0142"
+    assert gdit_redact.safe_label("Dr Smith Office", CALLER) == "number ending 0142"
+    assert gdit_redact.safe_label("", "") == "unknown caller"
+    for bad in ("Anaya has a school form", "Rowan called about the VA claim", "wire the money to my account",
+                "about the SCIF badge", "my home address is on the card", "call 410-555-0142 about it"):
+        assert gdit_redact.safe_purpose(bad) == gdit_redact.FALLBACK_PURPOSE, bad
+
+
+def test_sender_pins_the_exact_shape():
+    mail = notify_render.gdit_email(_row(fields={"reason": "Wants to confirm pickup."}))
+    ok = notify_send.gdit_notice_is_clean
     assert ok(mail["subject"], mail["text"], mail["html"]) is True
     # a synopsis, in any old or new form, is refused
     for tail in ("Summary: Wants to confirm pickup.", "Purpose: Wants to confirm pickup.", "Wants to confirm pickup."):
