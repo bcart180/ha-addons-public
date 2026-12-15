@@ -447,24 +447,30 @@ def voicemail_left_label(row: dict) -> str:
 
 
 def gdit_email(row: dict, test: bool = False) -> dict:
-    """Redacted work notice (0.8.11): caller label, time, voicemail yes/no, one neutral sentence.
-
-    No number beyond the last four digits, no transcript, audio, or link.  Family,
-    health, VA, address, money and classified or government text is dropped
-    (gdit_redact).  ``test`` marks a synthetic notice with a TEST prefix."""
+    """Work notice (0.8.11, 0.9.5): caller name, the full callback number as
+    (XXX) XXX-XXXX, the time, voicemail yes/no and one neutral synopsis of at
+    most 160 characters.  The full number appears here and in the HA admin view
+    only.  No transcript, audio, or link.  Family, health, VA, address, money and
+    classified or government text is dropped (gdit_redact).  test marks a
+    synthetic notice with a TEST prefix."""
     import gdit_redact
     from gdit_copy import GDIT_RECIPIENT
 
     f = row.get("fields") or {}
     label = gdit_redact.safe_label(f.get("caller_name") or "", f.get("callback_number") or f.get("caller_id") or "")
+    if label.startswith("number ending "):
+        label = "unknown caller"  # the full number has its own line now
+    number = call_summary.full_number_display(f.get("callback_number"), f.get("caller_id")) or "not provided"
     purpose = gdit_redact.safe_purpose(f.get("reason") or "", row.get("summary") or "")
     when_short = time_et_short(row.get("created_at") or 0)
     when = when_et(row.get("created_at") or 0)
     left = voicemail_left_label(row)
     prefix = "TEST: " if test else ""
     subject = f"{prefix}Call from {label} at {when_short}"[:SUBJECT_MAX]
-    text = (f"{prefix}Call from {label}\n\nVoicemail left: {left}\n\nTime: {when}\n\nPurpose: {purpose}")
-    safe_label_h, safe_left, safe_when, safe_purpose_h = (html.escape(x) for x in (label, left, when, purpose))
+    text = (f"{prefix}Call from {label}\n\nCallback: {number}\n\nTime: {when}\n\n"
+            f"Voicemail left: {left}\n\nSummary: {purpose}")
+    safe_label_h, safe_left, safe_when, safe_purpose_h, safe_number = (
+        html.escape(x) for x in (label, left, when, purpose, number))
     body_html = (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1"></head>'
@@ -472,9 +478,10 @@ def gdit_email(row: dict, test: bool = False) -> dict:
         "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif\">"
         '<div style="max-width:520px;margin:0 auto;padding:24px 18px">'
         f'<p style="margin:0 0 14px;font-size:16px;line-height:1.45">{prefix}Call from {safe_label_h}</p>'
-        f'<p style="margin:0 0 14px;font-size:16px;line-height:1.45">Voicemail left: {safe_left}</p>'
+        f'<p style="margin:0 0 14px;font-size:16px;line-height:1.45">Callback: {safe_number}</p>'
         f'<p style="margin:0 0 14px;font-size:16px;line-height:1.45">Time: {safe_when}</p>'
-        f'<p style="margin:0;font-size:16px;line-height:1.45">Purpose: {safe_purpose_h}</p>'
+        f'<p style="margin:0 0 14px;font-size:16px;line-height:1.45">Voicemail left: {safe_left}</p>'
+        f'<p style="margin:0;font-size:16px;line-height:1.45">Summary: {safe_purpose_h}</p>'
         "</div></body></html>"
     )
     ref = str(row.get("ref") or "")

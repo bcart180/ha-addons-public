@@ -48,7 +48,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.9.4"
+VERSION = "0.9.5"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -2004,17 +2004,19 @@ def build_senders(app: web.Application) -> dict:
 
     senders: dict = {}
     if mail_ready() and MAIL_BACKEND == "smtp":
-        # Proton only.  The GDIT work copy is not offered on this route.
+        # Proton only; the GDIT notice has its own AgentMail sender below.
         senders["email"] = smtp_send.smtp_sender(SMTP, MAIL_TO)
     elif mail_ready():
         senders["email"] = notify_send.agentmail_sender(session, AGENTMAIL_INBOX, AGENTMAIL_API_KEY, MAIL_TO)
-        if GDIT_WORK_COPY:
-            async def presence_check():
-                return await read_work_presence(app)
+    if GDIT_WORK_COPY and AGENTMAIL_API_KEY and notify_send.sender_allowed(AGENTMAIL_INBOX):
+        # 0.9.5: the work notice has its own sender.  It does not need the Proton
+        # route to be ready, and it stays on AgentMail when Proton moves to SMTP.
+        async def presence_check():
+            return await read_work_presence(app)
 
-            senders["gdit"] = notify_send.agentmail_gdit_sender(
-                session, AGENTMAIL_INBOX, AGENTMAIL_API_KEY, presence_check=presence_check,
-            )
+        senders["gdit"] = notify_send.agentmail_gdit_sender(
+            session, AGENTMAIL_INBOX, AGENTMAIL_API_KEY, presence_check=presence_check,
+        )
     if notify_send.NOTIFY_RE.fullmatch(PUSH_SERVICE or ""):
         async def call_service(domain, service, data):
             sess = session()
@@ -2280,6 +2282,7 @@ async def deliver_final(app: web.Application, row: dict) -> None:
     outbox.enqueue("email", ref, mail)
     outbox.enqueue("push", ref, notify_render.push(
         row, badge=reminders.badge_count(store.list_items()), quiet=call_summary.quiet_active()))
+    await follow_gdit(app, row)
     await _after_change(app)
     _log_safe(
         f"agent final ref={ref} source={row.get('final_source')} early={'yes' if row.get('hung_up_early') else 'no'} "
@@ -2599,22 +2602,21 @@ async def _capture_safe(app: web.Application) -> None:
         log.warning("recording tick %s", type(exc).__name__)
 
 
-async def follow_gdit(app: web.Application, row: dict, proton: str) -> str:
-    """After a Proton notice is sent or would-send: maybe enqueue a GDIT notice.
+async def follow_gdit(app: web.Application, row: dict) -> str:
+    """0.9.5: when a call is finalized, maybe enqueue the GDIT work notice.
 
-    Logs a reason code only.  Names, numbers, and the work address are never
-    logged.  When ``gdit_work_copy`` is off this is a quiet no-op
-    (reason ``disabled``).  The presence gate is ``person.bryson`` in
-    ``zone.work`` (person state and that zone's persons attribute) and is
-    fail-closed.
+    Independent of the Proton email: a failed, blocked or held Proton send does
+    not stop it, and it does not wait for it.  Logs a reason code only; names,
+    numbers and the work address are never logged.  When gdit_work_copy is off
+    this is a quiet no-op (reason disabled).  The presence gate is person.bryson
+    in zone.work (person state and that zone's persons attribute), fail-closed,
+    and the sender checks it again at send time.  The notify dry-run switch
+    still applies: with it on, the queued job closes as dry_run and is not sent.
     """
     if not GDIT_WORK_COPY:
         return "disabled"
     state, zone_persons = await read_work_presence(app)
-    reason = gdit_copy.decide(True, proton, state, zone_persons)
-    if reason == "dry_run":
-        log.info("gdit would-send reason=dry_run")
-        return reason
+    reason = gdit_copy.decide(True, state, zone_persons)
     if reason != "ok":
         log.info("gdit skip reason=%s", reason)
         return reason
@@ -2667,11 +2669,8 @@ async def agent_tick(app: web.Application) -> None:
     if gate == "dry_run":
         for jid in outbox.suppress_pending():
             log.info("dry_run on: would send %s (not sent)", jid)
-            kind, _, ref = jid.partition(":")
-            if kind == "email":
-                row = calls.by_ref(ref)
-                if row:
-                    await follow_gdit(app, row, "would-send")
+            if jid.startswith("gdit:"):
+                log.info("gdit would-send reason=dry_run")
         return
     if gate == "hold":
         expired = outbox.suppress_pending(status="expired",
@@ -2683,12 +2682,7 @@ async def agent_tick(app: web.Application) -> None:
             outbox.note_expired(len(expired))
             box["sensor_dirty"] = True
         return
-    pending_gdit = False
     for rec in await outbox.pump_once(senders):
-        if rec.get("kind") == "email" and rec.get("status") == "sent":
-            row = calls.by_ref(str(rec.get("ref") or ""))
-            if row and await follow_gdit(app, row, "sent") == "ok":
-                pending_gdit = True
         if rec.get("kind") == "gdit" and rec.get("status") == "sent":
             log.info("gdit sent reason=sent")
         elif rec.get("status") != "sent":
@@ -2696,13 +2690,6 @@ async def agent_tick(app: web.Application) -> None:
                         rec.get("last_code"), rec.get("status"))
             if rec.get("kind") == "email" and rec.get("status") == "dead":
                 await email_failed_alert(app, rec)
-    if pending_gdit:
-        for rec in await outbox.pump_once(senders):
-            if rec.get("kind") == "gdit" and rec.get("status") == "sent":
-                log.info("gdit sent reason=sent")
-            elif rec.get("status") != "sent":
-                log.warning("notify %s attempt=%s code=%s status=%s", rec.get("kind"), rec.get("attempts"),
-                            rec.get("last_code"), rec.get("status"))
 
 
 async def index(_request: web.Request) -> web.Response:

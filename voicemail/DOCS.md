@@ -368,66 +368,69 @@ on.  The last-4 is shown once: as the heading for an unknown caller, or as a
 subline under a name.  Times in the subject and body are 24-hour ET, like the
 inbox.  Prose uses two spaces after periods.
 
-## GDIT presence notice (0.8.8)
+## GDIT work notice (0.8.8, callback number 0.9.5)
 
-Off by default (`gdit_work_copy: false`).  Do not turn this on until a later
-explicit go-live.  Full transcripts still go only to the CallCatch inbox and
-Proton.  When the option is on, CallCatch may send a redacted call notice (0.8.11) to a pinned work address, only after the Proton notice, and only while
-Bryson is physically in the Home Assistant Work zone.
+Off by default (gdit_work_copy: false).  Full transcripts still go only to the
+CallCatch inbox and Proton.  When the option is on, CallCatch sends one short
+notice per finished call to a pinned work address, only while Bryson is
+physically in the Home Assistant Work zone.  It has its own AgentMail sender and
+does not wait for, or depend on, the Proton email.
 
 ### Gates
 
-- The option must be on.  Default is off (`reason=disabled`).
-- The Proton notice must already have been sent, or would have been sent while
-  `input_boolean.callcatch_notify_dry_run` is explicitly on.  If no Proton
-  notice goes out (no recipient, sender missing, or the job never sends), no
-  work notice is sent (`reason=no_proton`).
-- `person.bryson` must be in `zone.work`.  The person state is compared
-  case-insensitively to `Work`, and `person.bryson` must also appear in
-  `zone.work`'s `persons` attribute, so a second zone named Work does not
-  pass.  `home`, `not_home`, and any other known zone, or a readable
-  `zone.work` that does not list the person, are `reason=not_at_work`.
-  `unknown`, `unavailable`, a missing entity, an unreachable Home
-  Assistant read, or an unreadable `persons` attribute is
-  `reason=work_unknown`.  All of those fail closed: no notice is sent.  There
-  is no clock fallback, and `binary_sensor.bryson_at_work` is not used.
-- The same notify dry-run switch still applies.  With dry-run on, a notice
-  that would have been sent is logged as `reason=dry_run` and is not
-  enqueued, so turning the switch off later does not release a stored job.
-- The presence gate is checked again when the job is sent.  A pending job
-  older than about 15 minutes is dropped and not retried.  When
-  `gdit_work_copy` is off at startup, pending GDIT jobs are cleared.
+- The option must be on.  Default is off (reason=disabled).
+- person.bryson must be in zone.work.  The person state is compared
+  case-insensitively to Work, and person.bryson must also appear in zone.work's
+  persons attribute, so a second zone named Work does not pass.  home, not_home,
+  and any other known zone, or a readable zone.work that does not list the person,
+  are reason=not_at_work.  unknown, unavailable, a missing entity, an unreachable
+  Home Assistant read, or an unreadable persons attribute is reason=work_unknown.
+  All of those fail closed: no notice is sent.  There is no clock fallback, and
+  binary_sensor.bryson_at_work is not used.
+- The notice is queued when the call is finalized (0.9.5), whether or not the
+  Proton email sends, is held or fails.
+- The notify dry-run switch still applies.  With it on, the queued job closes as
+  dry_run and is never sent, so turning the switch off later does not release it.
+  If the switch is neither on nor off, the job is held and then drops as stale.
+- The presence gate is checked again when the job is sent.  A pending job older
+  than about 15 minutes is dropped and not retried.  When gdit_work_copy is off at
+  startup, pending GDIT jobs are cleared.
 
 ### Recipient pin
 
-The notice goes only to a single exact-address pin kept in code (one
-constant).  The address is not listed here.  The pin is a separate check from
-the Proton pin.  `mail_to` still accepts only `proton.me` and
-`protonmail.com`.  A distinct AgentMail category and Idempotency-Key
-(`callcatch-gdit-<ref>`) keep the two messages from crossing.
+The notice goes only to a single exact-address pin kept in code (one constant).
+The address is not listed here.  The pin is a separate check from the Proton pin.
+mail_to still accepts only proton.me and protonmail.com.  A distinct AgentMail
+category and Idempotency-Key (callcatch-gdit-<ref>) keep the two messages from
+crossing.  The notice is sent from the CallCatch AgentMail inbox.  AgentMail
+suppresses by recipient, so a suppression of the Proton address does not by itself
+block the work address; the first live send is the proof.
 
-### Redacted template (0.8.11)
+### Template (0.9.5)
 
 The body carries only:
 
-- `Call from {name}`, where the name is the caller's plain name, or `number ending ####`
-  when the name is missing, unusual, or would be redacted
-- `Voicemail left: Yes` or `Voicemail left: No` (the same recording
-  rule as the Proton notice)
-- the time in 24-hour America/New_York, for example `Tue Nov 24, 17:15 ET`
-- `Purpose:` one short neutral sentence from what the caller said, or
-  `Personal call; see Proton.` when nothing safe is left
+- Call from {name}: the caller's plain name, or unknown caller when the name is
+  missing, unusual, or would be redacted
+- Callback: the full number as (XXX) XXX-XXXX, or not provided when none is valid
+- Time: 24-hour America/New_York, for example Tue Nov 24, 17:15 ET
+- Voicemail left: Yes or No (the same recording rule as the Proton notice)
+- Summary: one short neutral sentence from what the caller said, at most 160
+  characters and cut at a word, or Personal call; details withheld. when nothing
+  safe is left
 
-The subject is `Call from {name} at {time} ET`.  Anything about family, health or
-VA matters, the home address, money or accounts, or classified or government work
-is removed before sending, any run of four or more digits is dropped, and the
-sender checks the finished text again.  No full number, transcript, audio, or link.
-A synthetic notice is marked `TEST:`.
+The subject is Call from {name} at {time} ET and never carries the number.
+Anything about family, health or VA matters, the home address, money or accounts,
+or classified or government work is removed before sending, any other run of four
+or more digits is dropped, and the sender checks the finished text again (shape,
+NANP number present once in the HTML, no link, no address, no second number).  No
+transcript, audio, or link.  A synthetic notice is marked TEST:.  The full number
+is allowed only in this notice and the HA admin view.
 
 The private words (family and other personal names, the home street and city, bank
-names) are not in the repository.  They come from the `gdit_redact_words` option
-(comma-separated).  While that option is empty the notice fails closed: the label is
-`number ending ####` and the purpose is `Personal call; see Proton.`
+names) are not in the repository.  They come from the gdit_redact_words option
+(comma-separated).  While that option is empty the notice fails closed: the name is
+unknown caller and the summary is the fixed fallback line.
 
 Logs print a reason code only.  Names, numbers, and the work address are
 never logged.

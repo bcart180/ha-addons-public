@@ -183,24 +183,29 @@ def build_agentmail_body(payload: dict, recipient: str) -> dict | None:
 
 
 def gdit_notice_is_clean(subject: str, text: str, html: str) -> bool:
-    """True only for the pinned redacted work notice (0.8.11).
+    """True only for the pinned work notice (0.8.11, 0.9.5).
 
-    Shape: caller label, voicemail yes/no, time, one purpose sentence.  The label
-    and purpose are re-checked against gdit_redact here, so a payload that was not
-    built by notify_render cannot carry family, health, VA, address, money or
-    classified text."""
+    Shape: caller label, callback number as (XXX) XXX-XXXX or "not provided",
+    time, voicemail yes/no, one synopsis of at most 160 characters.  The label
+    and synopsis are re-checked against gdit_redact here, so a payload that was
+    not built by notify_render cannot carry family, health, VA, address, money
+    or classified text, a second number, or a link."""
     import re
 
     import gdit_redact
 
     m = re.fullmatch(
-        r"(TEST: )?Call from (?P<label>[^\n]{1,60})\n\nVoicemail left: (?:Yes|No)\n\n"
-        r"Time: [A-Za-z]{3} [A-Za-z]{3} \d{1,2}, [0-2]\d:[0-5]\d ET\n\nPurpose: (?P<purpose>[^\n]{1,160})",
+        r"(TEST: )?Call from (?P<label>[^\n]{1,60})\n\n"
+        r"Callback: (?P<num>\(\d{3}\) \d{3}-\d{4}|not provided)\n\n"
+        r"Time: [A-Za-z]{3} [A-Za-z]{3} \d{1,2}, [0-2]\d:[0-5]\d ET\n\n"
+        r"Voicemail left: (?:Yes|No)\n\nSummary: (?P<purpose>[^\n]{1,160})",
         text,
     )
     if not m:
         return False
-    label, purpose = m.group("label"), m.group("purpose")
+    label, purpose, num = m.group("label"), m.group("purpose"), m.group("num")
+    if num != "not provided" and (num[1] in "01" or num[6] in "01" or html.count(num) != 1):
+        return False
     if not gdit_redact.label_is_safe(label) or not gdit_redact.purpose_is_safe(purpose):
         return False
     prefix = "TEST: " if text.startswith("TEST: ") else ""
@@ -209,9 +214,9 @@ def gdit_notice_is_clean(subject: str, text: str, html: str) -> bool:
     lowered = html.lower()
     if "href=" in lowered or "http:" in lowered or "https:" in lowered or "tel:" in lowered:
         return False
-    if "proton" in lowered.replace("see proton", "") or "@" in html or "<img" in lowered or "<script" in lowered:
+    if "proton" in lowered or "@" in html or "<img" in lowered or "<script" in lowered:
         return False
-    if "voicemail left:" not in lowered or "purpose:" not in lowered:
+    if "voicemail left:" not in lowered or "summary:" not in lowered or "callback:" not in lowered:
         return False
     return True
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.5 — 2026-12-14
+
+- **GDIT work notice now shows who called and how to call back (Bryson, 2026-12-10).**  While you are at work (person.bryson in the Work zone), each finished call sends one short notice to your GDIT address: the caller's name, the full callback number as (XXX) XXX-XXXX, the time in ET, whether a voicemail was left, and a one-line neutral summary of at most 160 characters.  No transcript, audio or links.  Family names, health or VA matters, the home address, money or accounts, and anything classified or government-related are still stripped; if the summary would carry any of that it becomes "Personal call; details withheld."  A caller whose name is withheld or unknown reads "unknown caller", and the number is still shown.  The full number appears only in this notice and the HA admin view; every other surface keeps last four.
+- **No longer waits for the Proton email.**  The notice is queued when the call is finalized and is sent by its own AgentMail sender, so a blocked or held Proton email cannot silence it.  The work-zone check is still repeated when it is sent, jobs older than 15 minutes are dropped, and the notify dry-run switch still applies.  The option stays off (gdit_work_copy: false) until it is turned on at deploy.
+- Test fixtures that used older numbers now use 555 numbers.
+- No schema, permission, port, email-route or Telnyx change.
+
 ## 0.9.4 — 2026-12-14
 
 - Security Audit lows from the 0.9.3 gate (PR #90).  L-1: if any reminder, badge or clear push fails, the reminder tick now waits about 5 minutes before trying again instead of 60 s, so a partial failure cannot re-send the pushes that worked every minute.  L-3: the phone-formatting test uses a 555 number.  No behavior change otherwise.  L-2 (unlock required for Mark handled) is left as optional.
