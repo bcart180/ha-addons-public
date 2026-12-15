@@ -34,6 +34,7 @@ import drive_backend
 import freebusy
 import gdit_copy
 import gdit_redact
+import gdit_relay
 import inbox_store
 import legacy_import
 import notify_outbox
@@ -48,7 +49,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.9.5"
+VERSION = "0.9.6"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -91,6 +92,7 @@ for _secret_key in (
     "agent_token",
     "agentmail_api_key",
     "smtp_password",
+    "gdit_relay_token",
     "telnyx_api_key",
     "xai_api_key",
 ):
@@ -155,6 +157,12 @@ EMAIL_FULL_NUMBER = bool(OPTS.get("email_full_number", False))  # off: last 4 on
 GDIT_REDACT_WORDS = str(OPTS.get("gdit_redact_words") or "")  # private deny-list; never in the repo
 _GDIT_WORDS_N = gdit_redact.set_private_words(GDIT_REDACT_WORDS)
 GDIT_WORK_COPY = bool(OPTS.get("gdit_work_copy", False))  # off: no work-hours copy (opt-in later)
+# 0.9.6: the GDIT notice leaves only through the Mac mini Proton relay (rule 7); never AgentMail.
+GDIT_RELAY = gdit_relay.Config(
+    url=str(OPTS.get("gdit_relay_url") or ""),
+    token=str(OPTS.get("gdit_relay_token") or ""),
+    pin=str(OPTS.get("gdit_relay_tls_sha256") or ""),
+)
 PUSH_SERVICE = str(OPTS.get("push_service") or "").strip()
 if PUSH_SERVICE.startswith("notify."):
     PUSH_SERVICE = PUSH_SERVICE[len("notify."):]
@@ -2004,19 +2012,19 @@ def build_senders(app: web.Application) -> dict:
 
     senders: dict = {}
     if mail_ready() and MAIL_BACKEND == "smtp":
-        # Proton only; the GDIT notice has its own AgentMail sender below.
+        # Proton only; the GDIT notice has its own relay sender below.
         senders["email"] = smtp_send.smtp_sender(SMTP, MAIL_TO)
     elif mail_ready():
         senders["email"] = notify_send.agentmail_sender(session, AGENTMAIL_INBOX, AGENTMAIL_API_KEY, MAIL_TO)
-    if GDIT_WORK_COPY and AGENTMAIL_API_KEY and notify_send.sender_allowed(AGENTMAIL_INBOX):
-        # 0.9.5: the work notice has its own sender.  It does not need the Proton
-        # route to be ready, and it stays on AgentMail when Proton moves to SMTP.
+    if GDIT_WORK_COPY:
+        # 0.9.6: the work notice goes only through the Mac mini Proton relay.  The sender is
+        # built even while the relay is not configured: it then answers "relay-not-configured"
+        # (retryable), the job waits in the queue, and the 15-minute stale rule drops it.
+        # There is no fallback route.
         async def presence_check():
             return await read_work_presence(app)
 
-        senders["gdit"] = notify_send.agentmail_gdit_sender(
-            session, AGENTMAIL_INBOX, AGENTMAIL_API_KEY, presence_check=presence_check,
-        )
+        senders["gdit"] = gdit_relay.relay_sender(session, GDIT_RELAY, presence_check=presence_check)
     if notify_send.NOTIFY_RE.fullmatch(PUSH_SERVICE or ""):
         async def call_service(domain, service, data):
             sess = session()
@@ -2652,8 +2660,20 @@ async def email_failed_alert(app: web.Application, rec: dict) -> None:
         log.error("notify email alert %s", type(exc).__name__)
 
 
+def expire_stale_gdit(outbox: "notify_outbox.Outbox", now: float | None = None) -> list[str]:
+    """Close pending GDIT jobs older than the stale window, whatever the gate or relay state.
+
+    A queued notice that could not go out (relay not configured, switch held) is dropped, not
+    kept for later; the payload is cleared.  Silent: no push, no expiry count."""
+    clock = notify_outbox.now_ts() if now is None else now
+    return outbox.suppress_pending(status="expired", created_before=clock - gdit_copy.GDIT_STALE_S,
+                                   kinds=("gdit",))
+
+
 async def agent_tick(app: web.Application) -> None:
     calls, outbox = ensure_agent(app)
+    for _jid in expire_stale_gdit(outbox):
+        log.info("gdit drop reason=stale")
     for row in calls.sweep(AGENT_INACTIVITY_S, HOOK_EXPECTED, HOOK_GRACE_S,
                            recording_hold=CAPTURE_ON, recording_grace_s=RECORDING_GRACE_S):
         await deliver_final(app, row)
@@ -2757,6 +2777,9 @@ async def on_startup(app: web.Application) -> None:
         if purged:
             log.info("removed %d stored row(s) with no caller speech (rule 2026-12-11)", purged)
     clear_pending_gdit_if_disabled(app)
+    scrubbed = ensure_agent(app)[1].scrub_closed_gdit()
+    if scrubbed:
+        log.info("gdit scrub payloads n=%s", scrubbed)
     if SENDER_DOMAIN_SETUP:
         box["sender_domain_task"] = asyncio.create_task(sender_domain_loop(app))
     box["bg"] = asyncio.create_task(background(app))

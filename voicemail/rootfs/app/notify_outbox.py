@@ -3,7 +3,8 @@
 Jobs live in /data/notify_outbox.json.  Each job id is ``<kind>:<ref>``, and
 ``enqueue`` refuses an id it already holds, so one call yields one email job
 and one push job no matter how many triggers fire.  A ``gdit`` job is the
-optional redacted work-hours copy, enqueued only after the Proton notice.  ``pump_once`` sends due
+optional redacted work-hours notice, queued when a call is finalized (0.9.6: its payload is
+scrubbed as soon as the job is no longer pending).  ``pump_once`` sends due
 jobs and retries failures with exponential backoff.  A job that keeps failing
 is parked as ``dead`` (visible in /api/diag counts) instead of being dropped.
 
@@ -151,6 +152,22 @@ class Outbox:
                 self._write(data)
         return done
 
+    def scrub_closed_gdit(self) -> int:
+        """0.9.6 (SA L-2): clear the payload of every GDIT job that is no longer pending.
+
+        Dead jobs written before 0.9.6 kept the name, full number and synopsis in
+        /data/notify_outbox.json; this removes them (run at startup).  Returns how many."""
+        n = 0
+        with exclusive_lock(self.lock_path):
+            data = self._read()
+            for job in data["jobs"].values():
+                if job.get("kind") == "gdit" and job.get("status") != "pending" and job.get("payload"):
+                    job["payload"] = {}
+                    n += 1
+            if n:
+                self._write(data)
+        return n
+
     def note_expired(self, n: int, clock: float | None = None) -> str:
         """R3-L1: fold ``n`` newly expired jobs into ONE pending masked push.
 
@@ -215,6 +232,8 @@ class Outbox:
                   or int(job.get("conflicts") or 0) > MAX_CONFLICT_RETRIES):
                 job["status"] = "dead"
                 job["done_at"] = clock
+                if job.get("kind") == "gdit":
+                    job["payload"] = {}  # 0.9.6 (SA L-2): no name, number or synopsis stays on disk
             else:
                 job["next_at"] = clock + backoff(job["attempts"])
             self._write(data)

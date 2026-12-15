@@ -21,10 +21,10 @@ BLOCKED_MAIL_DOMAINS = ("gmail.com", "googlemail.com")
 # Pinned recipient domains: Bryson's Proton.  Exact match, no subdomains.
 RECIPIENT_DOMAINS = ("proton.me", "protonmail.com")
 # The work-hours recipient is pinned in gdit_copy.GDIT_RECIPIENT only.
-# This does not change the Proton pin above.
+# This does not change the Proton pin above.  0.9.6: the GDIT notice leaves only through the
+# Mac mini relay (gdit_relay.py, Proton Bridge, rule 7), never AgentMail.
 GDIT_RECIPIENT = gdit_copy.GDIT_RECIPIENT
 CATEGORY_GDIT = "callcatch_gdit_notice"
-LABELS_GDIT = ("callcatch", CATEGORY_GDIT)
 # Sender allowlist, exact:
 # a dedicated AgentMail-hosted inbox whose local part starts with "callcatch",
 # or the single address callcatch@callcatch.brysoncarter.com.
@@ -183,46 +183,54 @@ def build_agentmail_body(payload: dict, recipient: str) -> dict | None:
 
 
 def gdit_notice_is_clean(subject: str, text: str, html: str) -> bool:
-    """True only for the pinned work notice (0.8.11, 0.9.5).
+    """True only for the pinned work notice (0.8.11, 0.9.5, 0.9.6).
 
-    Shape: caller label, callback number as (XXX) XXX-XXXX or "not provided",
-    time, voicemail yes/no, one synopsis of at most 160 characters.  The label
-    and synopsis are re-checked against gdit_redact here, so a payload that was
-    not built by notify_render cannot carry family, health, VA, address, money
-    or classified text, a second number, or a link."""
+    Shape: caller label, callback number as (XXX) XXX-XXXX or "not provided", time,
+    voicemail yes/no, one synopsis of at most 160 characters.  The label and synopsis
+    are re-checked against gdit_redact.  0.9.6 (SA L-3): the HTML is rebuilt from the
+    parsed fields by the same builder and must equal what was given, so the HTML
+    cannot say anything the plain text does not.  A "Family member" notice must read
+    "Callback: not provided".  No second number, link, address or transcript can ride along."""
     import re
 
     import gdit_redact
+    import notify_render
 
     m = re.fullmatch(
-        r"(TEST: )?Call from (?P<label>[^\n]{1,60})\n\n"
+        r"(?P<prefix>TEST: )?Call from (?P<label>[^\n]{1,60})\n\n"
         r"Callback: (?P<num>\(\d{3}\) \d{3}-\d{4}|not provided)\n\n"
-        r"Time: [A-Za-z]{3} [A-Za-z]{3} \d{1,2}, [0-2]\d:[0-5]\d ET\n\n"
-        r"Voicemail left: (?:Yes|No)\n\nSummary: (?P<purpose>[^\n]{1,160})",
+        r"Time: (?P<when>[A-Za-z]{3} [A-Za-z]{3} \d{1,2}, [0-2]\d:[0-5]\d ET)\n\n"
+        r"Voicemail left: (?P<left>Yes|No)\n\nSummary: (?P<purpose>[^\n]{1,160})",
         text,
     )
     if not m:
         return False
     label, purpose, num = m.group("label"), m.group("purpose"), m.group("num")
+    prefix = m.group("prefix") or ""
     if num != "not provided" and (num[1] in "01" or num[6] in "01" or html.count(num) != 1):
+        return False
+    if label == "Family member" and num != "not provided":
         return False
     if not gdit_redact.label_is_safe(label) or not gdit_redact.purpose_is_safe(purpose):
         return False
-    prefix = "TEST: " if text.startswith("TEST: ") else ""
     if not re.fullmatch(re.escape(prefix) + r"Call from " + re.escape(label) + r" at [0-2]\d:[0-5]\d ET", subject):
+        return False
+    expected = notify_render.gdit_html(label, num, m.group("when"), m.group("left"), purpose, prefix)
+    if html != expected:
         return False
     lowered = html.lower()
     if "href=" in lowered or "http:" in lowered or "https:" in lowered or "tel:" in lowered:
         return False
     if "proton" in lowered or "@" in html or "<img" in lowered or "<script" in lowered:
         return False
-    if "voicemail left:" not in lowered or "summary:" not in lowered or "callback:" not in lowered:
-        return False
     return True
 
 
-def build_gdit_agentmail_body(payload: dict, recipient: str) -> dict | None:
-    """The redacted GDIT notice, or None if the payload does not match the pinned route."""
+def build_gdit_body(payload: dict, recipient: str) -> dict | None:
+    """The GDIT notice body for the Mac mini relay, or None if the payload does not match.
+
+    {"to": [pin], "subject", "text", "html"}.  The relay pins the recipient again on its side.
+    """
     to = payload.get("to")
     if not isinstance(to, list) or to != [recipient] or not gdit_recipient_allowed(recipient):
         return None
@@ -237,7 +245,7 @@ def build_gdit_agentmail_body(payload: dict, recipient: str) -> dict | None:
         return None
     if not gdit_notice_is_clean(subject, text, html):
         return None
-    return {"to": [GDIT_RECIPIENT], "subject": subject, "text": text, "html": html, "labels": list(LABELS_GDIT)}
+    return {"to": [GDIT_RECIPIENT], "subject": subject, "text": text, "html": html}
 
 
 def agentmail_sender(get_session: Callable[[], Any], inbox: str, api_key: str,
@@ -265,55 +273,6 @@ def agentmail_sender(get_session: Callable[[], Any], inbox: str, api_key: str,
                                     allow_redirects=False) as resp:
                 if resp.status == 409 and conflict_is_key_reuse(await _read_error_body(resp)):
                     return False, "http-409-key-reused", False  # can never succeed: park now
-                return _classify(resp.status)
-        except Exception as exc:  # noqa: BLE001
-            return False, type(exc).__name__.lower(), True
-
-    return send
-
-
-def agentmail_gdit_sender(get_session: Callable[[], Any], inbox: str, api_key: str,
-                          presence_check: Callable[[], Awaitable[tuple[str | None, object | None]]] | None,
-                          recipient: str = GDIT_RECIPIENT,
-                          ) -> Callable[[dict], Awaitable[tuple[bool, str, bool]]]:
-    """Direct HTTPS POST to AgentMail for the pinned GDIT address.  No redirects.
-
-    ``presence_check`` is required and is re-run on every send attempt.  A
-    missing check, or a result that is not a ``(state, zone_persons)`` pair,
-    is fail-closed (``work_unknown``) and is not retried.
-    """
-
-    async def send(job: dict) -> tuple[bool, str, bool]:
-        if gdit_copy.job_is_stale(job):
-            return False, "stale", False
-        if presence_check is None:
-            return False, "work_unknown", False
-        snapshot = await presence_check()
-        if not isinstance(snapshot, (tuple, list)) or len(snapshot) != 2:
-            return False, "work_unknown", False
-        reason = gdit_copy.work_gate(True, snapshot[0], snapshot[1])
-        if reason != "ok":
-            return False, reason, False
-        if not sender_allowed(inbox) or parse_gdit_recipient(recipient) != GDIT_RECIPIENT:
-            return False, "blocked-address", False
-        body = build_gdit_agentmail_body(dict(job.get("payload") or {}), recipient)
-        if body is None:
-            return False, "blocked-payload", False
-        if not api_key:
-            return False, "not-configured", True
-        session = get_session()
-        if session is None:
-            return False, "no-session", True
-        url = AGENTMAIL_API.format(inbox=quote(inbox.strip().lower(), safe="@."))
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        idem = gdit_idempotency_key(job)
-        if idem:
-            headers["Idempotency-Key"] = idem
-        try:
-            async with session.post(url, json=body, headers=headers, timeout=TIMEOUT,
-                                    allow_redirects=False) as resp:
-                if resp.status == 409 and conflict_is_key_reuse(await _read_error_body(resp)):
-                    return False, "http-409-key-reused", False
                 return _classify(resp.status)
         except Exception as exc:  # noqa: BLE001
             return False, type(exc).__name__.lower(), True

@@ -209,19 +209,39 @@ configuration:
     name: GDIT notice private deny-list
     description: >-
       Comma-separated private words kept out of the GDIT notice: family and
-      other personal names, the home street and city, bank names.  Whole-word,
-      any case.  Empty means the GDIT notice shows only a number label and
-      "Personal call; see Proton."  Never put these words in the repo.
+      other personal names and nicknames, the home street and city, bank names,
+      doctor and VA provider names.  Whole-word, any case.  Empty means the
+      GDIT notice shows only the number and "Personal call; details withheld."
+      Never put these words in the repo.
+  gdit_relay_url:
+    name: GDIT relay URL (Mac mini)
+    description: >-
+      https address of the Mac mini Proton relay, for example
+      https://mac-mini.home.arpa:8443.  Private address or .home.arpa / .local
+      name only.  Empty means the relay is not installed yet and GDIT notices
+      are queued and then dropped after about 15 minutes.  They never go
+      another way.
+  gdit_relay_token:
+    name: GDIT relay token
+    description: >-
+      Bearer token the Mac mini relay checks (32 to 128 letters, digits,
+      dot, dash, underscore).
+  gdit_relay_tls_sha256:
+    name: GDIT relay certificate SHA-256
+    description: >-
+      SHA-256 fingerprint of the relay's TLS certificate (64 hex characters,
+      colons allowed).  The relay is trusted only if its certificate matches.
   gdit_work_copy:
     name: GDIT work presence notice
     description: >-
-      Off (default).  When on, a redacted call notice (caller name, voicemail
-      left yes or no, the 24-hour ET time, and one neutral purpose sentence;
-      no family, health, VA, address, money or government text, no number,
-      transcript, audio, or link) is sent to the pinned work address only after the
-      Proton notice, and only when person.bryson is in the Work zone.
-      Unknown or unavailable person state sends nothing.  Still honors the
-      notify dry-run switch.
+      Off (default).  When on, a short call notice (caller name or Family
+      member, the callback number, the 24-hour ET time, voicemail left yes or
+      no, and one neutral summary of at most 160 characters; no transcript,
+      audio, or link) is queued for the pinned work address while person.bryson
+      is in the Work zone.  It leaves only through the Mac mini Proton relay,
+      never AgentMail.  A family caller shows "Callback: not provided".  Unknown
+      or unavailable person state sends nothing.  Still honors the notify
+      dry-run switch.
   panel_base_url:
     name: Panel link base URL
     description: >-

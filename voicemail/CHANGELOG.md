@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.6 — 2026-12-14
+
+Security Audit conditions on the GDIT notice (PR #92 gate) and the Rule 7 transport decision.  gdit_work_copy stays off.
+
+- **The GDIT notice leaves only through the Mac mini Proton relay (Rule 7).**  The AgentMail path for the notice is gone, including any AgentMail copy.  The notice is sent to a token-protected relay on the Mac mini over https (private address, certificate pinned), which sends it from Proton Bridge to the one pinned work address.  New options: gdit_relay_url, gdit_relay_token, gdit_relay_tls_sha256.  Until the relay is installed and configured the notice is queued, retried, and dropped after about 15 minutes.  It never goes another way.
+- **Family callers: "Family member" and "Callback: not provided".**  No number goes to GDIT for a family caller, in the plain text or the HTML.  The notice is still sent with the time, voicemail yes/no and the redacted summary.  The sender refuses a Family member notice that carries a number.
+- **Stricter synopsis (SA M-1).**  The summary is normalized (NFKC, invisible characters removed) and replaced by "Personal call; details withheld." when any part of it hits a stem or plural of a medical, mental-health, VA, family, legal or money word (alcohol, rehab, meds, Rx, psychiatric, ketamine, TMS, V.A., cash, rent and others), a run of four or more spelled-out digits, or any non-ASCII letter.  Clause salvage is removed: one unsafe sentence in any source sends the fixed line.
+- **Hidden names stay out of the summary (SA L-1).**  When the name line reads "Family member" or "unknown caller", the summary falls back to the fixed line if any name token of the caller appears in it.  A caller whose name is shown is unaffected.
+- **No payload left on dead jobs (SA L-2).**  A GDIT job that dies has its name, number and summary cleared.  At startup any such payloads from earlier versions are purged from /data/notify_outbox.json.  Pending GDIT jobs older than 15 minutes are closed and cleared whatever the gate or relay state.
+- **HTML must match the text (SA L-3).**  Before sending, the sender rebuilds the HTML from the parsed fields and requires an exact match.
+- Correction to earlier notes: the full callback number appears once in the plain text and once in the HTML (never in the subject).
+- No permission, port or Telnyx change.
+
 ## 0.9.5 — 2026-12-14
 
 - **GDIT work notice now shows who called and how to call back (Bryson, 2026-12-10).**  While you are at work (person.bryson in the Work zone), each finished call sends one short notice to your GDIT address: the caller's name, the full callback number as (XXX) XXX-XXXX, the time in ET, whether a voicemail was left, and a one-line neutral summary of at most 160 characters.  No transcript, audio or links.  Family names, health or VA matters, the home address, money or accounts, and anything classified or government-related are still stripped; if the summary would carry any of that it becomes "Personal call; details withheld."  A caller whose name is withheld or unknown reads "unknown caller", and the number is still shown.  When the caller is family (the name is on the private deny-list or is a family relationship word), the caller line and subject read "Family member" instead; the notice is still sent with the full callback number, time and redacted summary, and the family member's name appears nowhere in it.  The full number appears only in this notice and the HA admin view; every other surface keeps last four.

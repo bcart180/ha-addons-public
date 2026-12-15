@@ -1,5 +1,5 @@
 name: CallCatch
-version: "0.9.5"
+version: "0.9.6"
 slug: voicemail
 description: Your Personalized Voicemail. iPhone-style house inbox (list + detail) via Supervisor ingress
 url: https://github.com/bcart180/ha-addons-public/tree/main/voicemail
@@ -68,6 +68,9 @@ options:
   email_full_number: false
   gdit_work_copy: false
   gdit_redact_words: ""
+  gdit_relay_url: ""
+  gdit_relay_token: ""
+  gdit_relay_tls_sha256: ""
   panel_base_url: ""
   push_service: ""
   late_update_push: true
@@ -124,6 +127,9 @@ schema:
   email_full_number: bool
   gdit_work_copy: bool
   gdit_redact_words: str?
+  gdit_relay_url: match(^(|https://[A-Za-z0-9.\-]{1,200}(:[0-9]{1,5})?/?)$)?
+  gdit_relay_token: password?
+  gdit_relay_tls_sha256: match(^(|[0-9A-Fa-f:]{64,95})$)?
   panel_base_url: match(^https?://[A-Za-z0-9.\-]{1,253}(:\d{1,5})?/?$)?
   push_service: str?
   late_update_push: bool

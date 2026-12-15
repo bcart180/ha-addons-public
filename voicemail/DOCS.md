@@ -368,71 +368,99 @@ on.  The last-4 is shown once: as the heading for an unknown caller, or as a
 subline under a name.  Times in the subject and body are 24-hour ET, like the
 inbox.  Prose uses two spaces after periods.
 
-## GDIT work notice (0.8.8, callback number 0.9.5)
+## GDIT work notice (0.8.8, callback number 0.9.5, relay-only transport 0.9.6)
 
 Off by default (gdit_work_copy: false).  Full transcripts still go only to the
-CallCatch inbox and Proton.  When the option is on, CallCatch sends one short
-notice per finished call to a pinned work address, only while Bryson is
-physically in the Home Assistant Work zone.  It has its own AgentMail sender and
-does not wait for, or depend on, the Proton email.
+CallCatch inbox and Proton.  When the option is on, CallCatch queues one short
+notice per finished call for a pinned work address, only while Bryson is
+physically in the Home Assistant Work zone.  It does not wait for, or depend on,
+the Proton email.
+
+### Transport: the Mac mini Proton relay only (Rule 7)
+
+The notice leaves only through Proton Bridge on the Mac mini.  CallCatch never
+sends it through AgentMail, and there is no fallback route.  The add-on talks to
+a relay on the Mac mini:
+
+- POST {gdit_relay_url}/v1/gdit-notice, https only, to a private IPv4 address or a
+  .home.arpa / .local name.  The relay certificate is checked against the SHA-256
+  fingerprint in gdit_relay_tls_sha256.
+- Authorization: Bearer gdit_relay_token (32 to 128 characters).  Idempotency-Key:
+  callcatch-gdit-<ref>, so a retry never sends twice.
+- JSON body: ref, to (the one pinned address), subject, text, html.  The relay must
+  check the token, refuse any other recipient, and send from the Proton Bridge
+  account.  2xx means delivered (a repeat of the same key is also 2xx).  408, 409,
+  425, 429, 5xx or no answer are retried.  Any other status parks the job.
+- Not configured (no URL, token or fingerprint): the sender answers
+  relay-not-configured, the job waits in the queue, and it is dropped after about
+  15 minutes.  Nothing is sent another way.
+- The relay is built separately with the Mac mini work.  Until then keep
+  gdit_work_copy off, or accept that notices are queued and dropped.
 
 ### Gates
 
 - The option must be on.  Default is off (reason=disabled).
 - person.bryson must be in zone.work.  The person state is compared
   case-insensitively to Work, and person.bryson must also appear in zone.work's
-  persons attribute, so a second zone named Work does not pass.  home, not_home,
-  and any other known zone, or a readable zone.work that does not list the person,
-  are reason=not_at_work.  unknown, unavailable, a missing entity, an unreachable
-  Home Assistant read, or an unreadable persons attribute is reason=work_unknown.
-  All of those fail closed: no notice is sent.  There is no clock fallback, and
-  binary_sensor.bryson_at_work is not used.
-- The notice is queued when the call is finalized (0.9.5), whether or not the
-  Proton email sends, is held or fails.
+  persons attribute, so a second zone named Work does not pass.  Anything else
+  known is reason=not_at_work.  unknown, unavailable, a missing entity, an
+  unreachable Home Assistant read, or an unreadable persons attribute is
+  reason=work_unknown.  All fail closed.  There is no clock fallback.
+- The notice is queued when the call is finalized, whether or not the Proton email
+  sends, is held or fails.
 - The notify dry-run switch still applies.  With it on, the queued job closes as
-  dry_run and is never sent, so turning the switch off later does not release it.
-  If the switch is neither on nor off, the job is held and then drops as stale.
+  dry_run and is never sent.  If the switch is neither on nor off, the job is held
+  and then dropped.
 - The presence gate is checked again when the job is sent.  A pending job older
-  than about 15 minutes is dropped and not retried.  When gdit_work_copy is off at
-  startup, pending GDIT jobs are cleared.
+  than about 15 minutes is dropped and not retried, whatever the gate or relay
+  state.  When gdit_work_copy is off at startup, pending GDIT jobs are cleared.
+- A GDIT job that dies, expires or is closed has its payload (name, number,
+  summary) cleared.  At startup any payload left by an earlier version on a closed
+  GDIT job is purged.
 
 ### Recipient pin
 
 The notice goes only to a single exact-address pin kept in code (one constant).
-The address is not listed here.  The pin is a separate check from the Proton pin.
-mail_to still accepts only proton.me and protonmail.com.  A distinct AgentMail
-category and Idempotency-Key (callcatch-gdit-<ref>) keep the two messages from
-crossing.  The notice is sent from the CallCatch AgentMail inbox.  AgentMail
-suppresses by recipient, so a suppression of the Proton address does not by itself
-block the work address; the first live send is the proof.
+The address is not listed here.  The relay pins the same address on its side.
+mail_to still accepts only proton.me and protonmail.com.
 
-### Template (0.9.5)
+### Template (0.9.6)
 
 The body carries only:
 
-- Call from {name}: the caller's plain name, or unknown caller when the name is
-  missing, unusual, or would be redacted.  A family caller (name on the private
-  deny-list, or a family relationship word) reads "Family member"; the notice is
-  still sent and the family member's name appears nowhere in it
-- Callback: the full number as (XXX) XXX-XXXX, or not provided when none is valid
+- Call from {name}: the caller's plain name, unknown caller when the name is
+  missing, unusual, or would be redacted, or Family member when the caller is
+  family (name on the private deny-list, or a family relationship word)
+- Callback: the full number as (XXX) XXX-XXXX, or not provided when none is valid.
+  A Family member notice always reads not provided
 - Time: 24-hour America/New_York, for example Tue Nov 24, 17:15 ET
 - Voicemail left: Yes or No (the same recording rule as the Proton notice)
 - Summary: one short neutral sentence from what the caller said, at most 160
-  characters and cut at a word, or Personal call; details withheld. when nothing
-  safe is left
+  characters and cut at a word, or Personal call; details withheld. when anything
+  is doubtful
 
-The subject is Call from {name} at {time} ET and never carries the number.
-Anything about family, health or VA matters, the home address, money or accounts,
-or classified or government work is removed before sending, any other run of four
-or more digits is dropped, and the sender checks the finished text again (shape,
-NANP number present once in the HTML, no link, no address, no second number).  No
-transcript, audio, or link.  A synthetic notice is marked TEST:.  The full number
-is allowed only in this notice and the HA admin view.
+The subject is Call from {name} at {time} ET and never carries the number.  The
+full number appears once in the plain-text part and once in the HTML part of the
+message (correction to the 0.9.5 note, which said HTML only), and nowhere else:
+not in the subject, logs, events, sensors or the push.
 
-The private words (family and other personal names, the home street and city, bank
-names) are not in the repository.  They come from the gdit_redact_words option
-(comma-separated).  While that option is empty the notice fails closed: the name is
-unknown caller and the summary is the fixed fallback line.
+The summary is a deny-list with fixed stems: any family, health, VA, mental-health,
+legal, address, money or classified or government word, any stem or plural of the
+ones listed (for example alcohol, rehab, meds, Rx, psychiatric, ketamine, TMS,
+V.A., cash, rent), any run of four or more digits or spelled-out digits, any
+email address, link or street, any non-ASCII letter (text is first normalized with
+NFKC and invisible characters are removed), or any word on the private list makes
+the whole summary the fixed line.  There is no clause salvage.  When the name line
+is Family member or unknown caller and a name token of the caller appears in the
+summary, it is the fixed line too.  The sender rebuilds the HTML from the parsed
+fields and refuses a message whose HTML differs, and it re-runs every check above.
+A synthetic notice is marked TEST:.
+
+The private words (family and other personal names and nicknames, the home street
+and city, bank names, doctor and VA provider names) are not in the repository.
+They come from the gdit_redact_words option (comma-separated).  While that option
+is empty the notice fails closed: the name is unknown caller and the summary is the
+fixed line.
 
 Logs print a reason code only.  Names, numbers, and the work address are
 never logged.
