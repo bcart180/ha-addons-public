@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.8 — 2026-12-14
+
+Security Audit findings from the 0.9.7 gate.  gdit_work_copy stays off.
+
+- **The GDIT caller label only uses a contacts or carrier caller-ID name (SA M-1).**  If the name came from what the caller said on the call (the phone agent writes it down), or the name has no known source, the notice reads "unknown caller".  A name the caller spoke can therefore never reach the subject or the body.  The family check still runs on the stored name, so a family caller still reads "Family member" with "Callback: not provided".
+- **Aged-out work notices are not reported as failures (SA L-A).**  A GDIT notice that ages out after 15 minutes without ever being attempted has no failure code.  It is now treated as "stale", which is not reported.  A notice that aged out after a relay failure still reports that failure code.
+- No permission, port, email-route or Telnyx change.
+
 ## 0.9.7 — 2026-12-14
 
 Security Audit lows from the 0.9.6 gate, and Chief of Staff decision D-A.  gdit_work_copy stays off.

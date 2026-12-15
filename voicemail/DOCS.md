@@ -428,7 +428,7 @@ mail_to still accepts only proton.me and protonmail.com.
 
 There is no synopsis (Chief of Staff decision D-A, 2026-12-14).  The body carries only:
 
-- Call from {name}: the caller's plain name, unknown caller when the name is
+- Call from {name}: the caller's plain name (only when it came from contacts or carrier caller ID, CNAM; a name the caller said on the call is never used, 0.9.8), unknown caller when the name is
   missing, unusual, or would be redacted, or Family member when the caller is
   family (name on the private deny-list, or a family relationship word)
 - Callback: the full number as (XXX) XXX-XXXX, or not provided when none is valid.

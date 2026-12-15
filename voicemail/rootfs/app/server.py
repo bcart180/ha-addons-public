@@ -49,7 +49,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.9.7"
+VERSION = "0.9.8"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -2698,6 +2698,12 @@ async def gdit_failure_clear(app: web.Application) -> None:
         log.warning("gdit alert clear %s", type(exc).__name__)
 
 
+def gdit_stale_alert_code(last_code: Any) -> str:
+    """0.9.8 (SA L-A): an aged-out GDIT job that was never attempted has no code; report it as stale."""
+    code = str(last_code or "").strip().lower()
+    return code if code else "stale"
+
+
 def expire_stale_gdit(outbox: "notify_outbox.Outbox", now: float | None = None) -> list[str]:
     """Close pending GDIT jobs older than the stale window, whatever the gate or relay state.
 
@@ -2713,7 +2719,7 @@ async def agent_tick(app: web.Application) -> None:
     for jid in expire_stale_gdit(outbox):
         log.info("gdit drop reason=stale")
         job = outbox.get(jid) or {}
-        await gdit_failure_alert(app, str(job.get("ref") or ""), str(job.get("last_code") or "") or "not-sent")
+        await gdit_failure_alert(app, str(job.get("ref") or ""), gdit_stale_alert_code(job.get("last_code")))
     for row in calls.sweep(AGENT_INACTIVITY_S, HOOK_EXPECTED, HOOK_GRACE_S,
                            recording_hold=CAPTURE_ON, recording_grace_s=RECORDING_GRACE_S):
         await deliver_final(app, row)
