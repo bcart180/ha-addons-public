@@ -44,7 +44,7 @@ def item(ref="CC-AAAAA", created=None, **kw):
 
 def test_format_phone_runs_spoken_and_typed():
     assert call_summary.format_phone_runs("call 4 1 0 5 5 5 0 1 4 2 today") == "call (410) 555-0142 today"
-    assert call_summary.format_phone_runs("at 443 679 0577.") == "at (443) 679-0577."
+    assert call_summary.format_phone_runs("at 443 555 0177.") == "at (443) 555-0177."
     assert call_summary.format_phone_runs("+1 410-555-0142") == "(410) 555-0142"
     # Not a NANP number: left alone.
     assert call_summary.format_phone_runs("order 0123456789") == "order 0123456789"

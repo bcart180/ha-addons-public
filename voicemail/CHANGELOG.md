@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.4 — 2026-12-14
+
+- Security Audit lows from the 0.9.3 gate (PR #90).  L-1: if any reminder, badge or clear push fails, the reminder tick now waits about 5 minutes before trying again instead of 60 s, so a partial failure cannot re-send the pushes that worked every minute.  L-3: the phone-formatting test uses a 555 number.  No behavior change otherwise.  L-2 (unlock required for Mark handled) is left as optional.
+- No option, schema, permission, port, email-route or Telnyx change.
+
 ## 0.9.3 — 2026-12-14
 
 - **Missed calls that remind you (Bryson, 2026-12-11 and 2026-12-14).**  The app-icon badge now shows how many calls still need you (Needs action plus Waiting).  It updates silently whenever that number changes, so it comes back after the app resets it.  Each new-call push has **Mark handled** and **Call back** buttons.  Call back opens CallCatch, where the number and call button are behind the HA login.  No number rides in the push.  A call that is still open gets its notification re-sent with the same tag, so it replaces instead of stacking.  This happens 2 hours after the call, then at 09:00 and 18:00 ET, at most 6 times.  Nothing is sent 21:00–08:00 ET.  Marking a call handled, from the push or the panel, removes its notification and lowers the badge.  Calls from before this version are not reminded about, but they still count in the badge.  The new-call push is time-sensitive.  From 00:00 to 06:00 ET it arrives silently.  Every one of these sends goes through the same `input_boolean.callcatch_notify_dry_run` gate as every other CallCatch push.
