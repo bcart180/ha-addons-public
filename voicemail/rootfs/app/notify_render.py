@@ -460,6 +460,8 @@ def gdit_email(row: dict, test: bool = False) -> dict:
     label = gdit_redact.safe_label(f.get("caller_name") or "", f.get("callback_number") or f.get("caller_id") or "")
     if label.startswith("number ending "):
         label = "unknown caller"  # the full number has its own line now
+    if gdit_redact.is_family_caller(f.get("caller_name") or ""):
+        label = "Family member"  # the notice is still sent; the name never appears
     number = call_summary.full_number_display(f.get("callback_number"), f.get("caller_id")) or "not provided"
     purpose = gdit_redact.safe_purpose(f.get("reason") or "", row.get("summary") or "")
     when_short = time_et_short(row.get("created_at") or 0)

@@ -171,11 +171,29 @@ def test_unknown_name_label_is_unknown_caller_and_number_has_its_own_line():
     assert "number ending" not in mail["text"]
 
 
-def test_family_caller_name_is_withheld_but_callback_number_stays():
-    mail = notify_render.gdit_email(_row(fields={"caller_name": "Rowan Howe", "reason": "Wants a quote."}))
-    assert "Rowan" not in mail["subject"] + mail["text"] + mail["html"]
-    assert mail["subject"].startswith("Call from unknown caller")
-    assert "Callback: (555) 555-0142" in mail["text"]
+def test_family_caller_reads_family_member_and_name_appears_nowhere():
+    for name, reason, summary in (
+        ("Rowan Howe", "Wants a quote.", ""),
+        ("rowan", "Rowan wants to confirm pickup on Saturday.", "Rowan asked about pickup."),
+        ("Mom", "Wants a callback.", ""),
+    ):
+        mail = notify_render.gdit_email(_row(fields={"caller_name": name, "reason": reason}, summary=summary))
+        blob = mail["subject"] + mail["text"] + mail["html"]
+        assert "rowan" not in blob.lower() and "mom" not in blob.lower(), name
+        assert mail["subject"] == "Call from Family member at 17:15 ET", name
+        assert mail["text"].startswith("Call from Family member\n\nCallback: (555) 555-0142\n\nTime: Tue Nov 24, 17:15 ET")
+        assert "Voicemail left: Yes" in mail["text"] and "Summary: " in mail["text"]
+        assert "Call from Family member" in mail["html"]
+        assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
+    # The family name in the summary is dropped, not shown.
+    mail = notify_render.gdit_email(_row(fields={"caller_name": "Rowan", "reason": "Rowan wants to confirm pickup on Saturday."}, summary=""))
+    assert "Rowan" not in mail["text"]
+    # A withheld name that is not family stays "unknown caller".
+    other = notify_render.gdit_email(_row(fields={"caller_name": "Dr Smith Office", "reason": "Wants a quote."}))
+    assert other["subject"] == "Call from unknown caller at 17:15 ET"
+    # While the private list is not loaded nobody is identified as family (fail closed).
+    gdit_redact.set_private_words("")
+    assert gdit_redact.is_family_caller("Rowan Howe") is False
 
 
 def test_synopsis_is_capped_at_160_and_cut_at_a_word():

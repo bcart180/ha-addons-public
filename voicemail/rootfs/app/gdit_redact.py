@@ -164,9 +164,25 @@ def purpose_is_safe(text: str) -> bool:
     return configured() and bool(t) and len(t) <= PURPOSE_MAX and t[-1] in ".!?" and not unsafe(t[:-1])
 
 
+_FAMILY_WORDS = re.compile(r"\b(?:%s)\b" % _FAMILY, re.I)
+
+
+def is_family_caller(name: str) -> bool:
+    """True when the caller's name is a family relationship word or on the private deny-list.
+
+    The private list also holds the home street, city and bank names, which a caller
+    name will not be, so a private-list hit on the name is treated as family.
+    False while the private list is not loaded: the caller then reads "unknown caller".
+    """
+    n = _clean(name)
+    if not configured() or not n:
+        return False
+    return bool(_PRIVATE.search(n) or _FAMILY_WORDS.search(n))
+
+
 def label_is_safe(text: str) -> bool:
     t = _clean(text)
-    if t in ("unknown caller",):
+    if t in ("unknown caller", "Family member"):
         return True
     m = re.fullmatch(r"number ending \d{4}", t)
     if m:

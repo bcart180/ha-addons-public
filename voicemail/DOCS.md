@@ -411,7 +411,9 @@ block the work address; the first live send is the proof.
 The body carries only:
 
 - Call from {name}: the caller's plain name, or unknown caller when the name is
-  missing, unusual, or would be redacted
+  missing, unusual, or would be redacted.  A family caller (name on the private
+  deny-list, or a family relationship word) reads "Family member"; the notice is
+  still sent and the family member's name appears nowhere in it
 - Callback: the full number as (XXX) XXX-XXXX, or not provided when none is valid
 - Time: 24-hour America/New_York, for example Tue Nov 24, 17:15 ET
 - Voicemail left: Yes or No (the same recording rule as the Proton notice)
