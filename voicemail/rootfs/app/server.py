@@ -1669,7 +1669,7 @@ async def handle_notification_action(app: web.Application, data: Any) -> dict:
         log.info("notification action handled ref=%s not-found", ref)
         return {"ok": False, "error": "not-found"}
     await _after_change(app)
-    _box(app)["reminder_tick_at"] = 0  # clear the notification and badge now
+    _box(app)["reminder_tick_at"] = None  # clear the notification and badge now
     await reminder_tick(app)
     log.info("notification action handled ref=%s changed=%s", ref, result.get("changed"))
     return {"ok": True, "changed": bool(result.get("changed"))}
@@ -1706,7 +1706,8 @@ async def reminder_tick(app: web.Application) -> list[dict]:
     other CallCatch push; state advances only when every send went through."""
     box = _box(app)
     loop_now = asyncio.get_running_loop().time()
-    if loop_now - float(box.get("reminder_tick_at") or 0) < REMINDER_TICK_S:
+    last = box.get("reminder_tick_at")
+    if last is not None and loop_now - float(last) < REMINDER_TICK_S:
         return []
     box["reminder_tick_at"] = loop_now
     if legacy_enabled() or not notify_send.NOTIFY_RE.fullmatch(PUSH_SERVICE or ""):
@@ -1746,7 +1747,8 @@ async def sensor_self_heal(app: web.Application) -> bool:
     pyscript inbox) overwrote it.  True when a republish was queued."""
     box = _box(app)
     loop_now = asyncio.get_running_loop().time()
-    if loop_now - float(box.get("sensor_check_at") or 0) < SENSOR_CHECK_S:
+    last = box.get("sensor_check_at")
+    if last is not None and loop_now - float(last) < SENSOR_CHECK_S:
         return False
     box["sensor_check_at"] = loop_now
     if legacy_enabled() or not _in_ha() or box.get("session") is None:

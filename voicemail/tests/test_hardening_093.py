@@ -248,7 +248,7 @@ async def test_reminder_tick_respects_gate_and_sends_badge(monkeypatch, tmp_path
         mod.notify_gate = gate_dry
         assert await mod.reminder_tick(app) == [] and sent == []
         mod.notify_gate = gate_send
-        mod._box(app)["reminder_tick_at"] = 0
+        mod._box(app)["reminder_tick_at"] = None
         acts = await mod.reminder_tick(app)
         assert [a["kind"] for a in acts] == ["badge"]
         assert sent[-1][0] == "notify" and sent[-1][2]["message"] == "delete_alert"
