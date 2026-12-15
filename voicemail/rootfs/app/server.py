@@ -48,7 +48,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.9.3"
+VERSION = "0.9.4"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -1736,6 +1736,9 @@ async def reminder_tick(app: web.Application) -> list[dict]:
         ok_all = ok_all and ok
     if ok_all:
         state.save(data)
+    else:
+        # L-1 (SA 2026-12-14): after a partial send failure retry in ~5 min, not 60 s.
+        box["reminder_tick_at"] = loop_now + 4 * REMINDER_TICK_S
     return actions
 
 
