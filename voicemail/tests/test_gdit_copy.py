@@ -195,7 +195,9 @@ def test_synopsis_is_capped_at_160_and_cut_at_a_word():
 
 def test_sender_check_pins_the_callback_line():
     mail = notify_render.gdit_email(_row(fields={"reason": "Wants a quote."}))
-    ok = lambda text, html=None: notify_send.gdit_notice_is_clean(mail["subject"], text, html or mail["html"])
+    def ok(text, html=None):
+        return notify_send.gdit_notice_is_clean(mail["subject"], text, html or mail["html"])
+
     assert ok(mail["text"]) is True
     assert ok(mail["text"].replace("(555) 555-0142", "5555550142")) is False  # wrong format
     assert ok(mail["text"].replace("(555) 555-0142", "(155) 555-0142")) is False  # not NANP
