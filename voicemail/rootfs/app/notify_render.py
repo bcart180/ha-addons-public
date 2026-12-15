@@ -476,7 +476,7 @@ def gdit_html(label: str, number: str, when: str, left: str, prefix: str = "") -
 
 
 def gdit_email(row: dict, test: bool = False) -> dict:
-    """Work notice (0.8.11, 0.9.7): who called (caller name, "unknown caller" or "Family member"),
+    """Work notice (0.8.11, 0.9.7, 0.9.8): who called (a contacts or CNAM caller name, "unknown caller" or "Family member"),
     the full callback number as (XXX) XXX-XXXX, the time, voicemail yes/no and ONE FIXED LINE.
     No synopsis: nothing the caller said (reason, summary, transcript) is read here.  The full
     number appears once in the plain text and once in the HTML, and in the HA admin view only.
@@ -487,7 +487,12 @@ def gdit_email(row: dict, test: bool = False) -> dict:
 
     f = row.get("fields") or {}
     caller_name = f.get("caller_name") or ""
-    label = gdit_redact.safe_label(caller_name, f.get("callback_number") or f.get("caller_id") or "")
+    # 0.9.8 (SA M-1): only a contacts or carrier CNAM name may be the label.  A name the phone agent
+    # wrote from what the caller said (source "spoken"), or a name with no source, is withheld.
+    if str(f.get("caller_name_source") or "") in ("contact", "cnam"):
+        label = gdit_redact.safe_label(caller_name, f.get("callback_number") or f.get("caller_id") or "")
+    else:
+        label = "unknown caller"
     if label.startswith("number ending "):
         label = "unknown caller"  # the full number has its own line now
     family = gdit_redact.is_family_caller(caller_name)

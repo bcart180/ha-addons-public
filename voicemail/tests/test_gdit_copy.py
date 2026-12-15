@@ -1,4 +1,4 @@
-"""GDIT work notice (0.8.8, 0.9.7): zone gate, callback number, redacted synopsis, pins, independent of Proton.
+"""GDIT work notice (0.8.8, 0.9.8): zone gate, callback number, redacted synopsis, pins, independent of Proton.
 
 Fake data only: 555-01xx numbers and invented names.
 """
@@ -233,7 +233,7 @@ def test_sender_check_pins_the_callback_line():
 
 
 def test_nothing_the_caller_said_reaches_the_gdit_payload():
-    """0.9.7 (CoS D-A): no reason, summary or transcript text is read, however harmless or harmful."""
+    """0.9.8 (CoS D-A): no reason, summary or transcript text is read, however harmless or harmful."""
     marks = ("ZEBRAQUOKKA", "MARIGOLDVALE", "PELICANDRIFT")
     row = _row(
         summary=f"{marks[0]} wants a quote about the fence and the doctor",
@@ -436,7 +436,7 @@ async def test_option_default_off_is_quiet_disabled(monkeypatch, tmp_path, caplo
         agentmail_inbox="callcatch-test@agentmail.to",
     )
     assert mod.GDIT_WORK_COPY is False
-    assert mod.VERSION == "0.9.7"
+    assert mod.VERSION == "0.9.8"
     async with TestClient(TestServer(mod.make_app())) as client:
         app = client.server.app
         sent = []
@@ -551,7 +551,7 @@ async def test_presence_fail_closed_skips_notice(monkeypatch, tmp_path, caplog, 
 
 @pytest.mark.asyncio
 async def test_gdit_is_independent_of_the_proton_email(monkeypatch, tmp_path, caplog):
-    """0.9.7: no email sender, a 403 email, or a held email never stops the work notice."""
+    """0.9.8: no email sender, a 403 email, or a held email never stops the work notice."""
     caplog.set_level(logging.INFO)
     for label, senders_for in (
         ("no-email-sender", lambda fake, dead: {"push": fake, "gdit": fake}),
@@ -601,7 +601,7 @@ async def test_gdit_is_not_sent_when_away_even_if_proton_sent(monkeypatch, tmp_p
 
 
 def test_gdit_has_no_agentmail_path(monkeypatch, tmp_path):
-    """0.9.7 (Rule 7): the notice goes only through the Mac mini relay."""
+    """0.9.8 (Rule 7): the notice goes only through the Mac mini relay."""
     import inspect
 
     for gone in ("agentmail_gdit_sender", "build_gdit_agentmail_body", "LABELS_GDIT"):
@@ -836,7 +836,7 @@ def test_unconfigured_private_list_fails_closed_to_number_label_and_fallback():
     assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
 
 
-# ---------------------------------------------------------------- 0.9.7
+# ---------------------------------------------------------------- 0.9.8
 
 
 class _Resp:
@@ -1145,7 +1145,7 @@ def test_l3_html_is_rebuilt_from_the_text_and_must_match():
 
 
 
-# ---------------------------------------------------------------- 0.9.7 (SA L-1, L-2, failure alert, no synopsis)
+# ---------------------------------------------------------------- 0.9.8 (SA L-1, L-2, failure alert, no synopsis)
 @pytest.mark.parametrize("host", ["10.0.0.5", "192.168.1.20", "172.16.4.9", "mac-mini.home.arpa", "mac-mini.local"])
 def test_l1_relay_host_accepts_private_lan_hosts(host):
     assert gdit_relay.relay_host_allowed(host) is True
@@ -1287,3 +1287,134 @@ async def test_dead_and_expired_gdit_jobs_raise_the_alert_and_a_send_dismisses_i
         await _finalize(mod, client, "dead-alert-2")
         await mod.agent_tick(app)
         assert ("dismiss", mod.GDIT_ALERT_ID, "") in calls
+
+
+
+# ---------------------------------------------------------------- 0.9.8 (SA M-1, L-A)
+SPOKEN = "Please call me back about the fence"
+
+
+@pytest.mark.parametrize("source", ["spoken", "", None, "none", "agent", "Contact", "CNAM"])
+def test_m1_spoken_or_unsourced_name_never_reaches_the_gdit_label_or_subject(source):
+    row = _row(fields={"caller_name": SPOKEN, "caller_name_source": source or ""})
+    if source is None:
+        row["fields"].pop("caller_name_source", None)
+    mail = notify_render.gdit_email(row)
+    blob = mail["subject"] + mail["text"] + mail["html"]
+    assert mail["subject"].startswith("Call from unknown caller at "), source
+    for word in ("Please", "call me", "fence", "back about"):
+        assert word not in blob, (source, word)
+    assert notify_send.gdit_notice_is_clean(mail["subject"], mail["text"], mail["html"]) is True
+
+
+@pytest.mark.parametrize("source", ["contact", "cnam"])
+def test_m1_contacts_and_cnam_names_are_still_used(source):
+    mail = notify_render.gdit_email(_row(fields={"caller_name": "Jordan Hale", "caller_name_source": source}))
+    assert mail["subject"] == "Call from Jordan Hale at 17:15 ET"
+    assert "Call from Jordan Hale" in mail["text"] and "Call from Jordan Hale" in mail["html"]
+
+
+def test_m1_row_without_a_source_key_is_unknown_caller():
+    row = _row()
+    row["fields"].pop("caller_name_source", None)
+    mail = notify_render.gdit_email(row)
+    assert mail["subject"].startswith("Call from unknown caller at ")
+    assert "Jordan" not in repr(mail)
+
+
+def test_m1_spoken_family_name_still_reads_family_member_without_a_number():
+    mail = notify_render.gdit_email(_row(fields={"caller_name": "Rowan Howe", "caller_name_source": "spoken"}))
+    assert mail["subject"].startswith("Call from Family member")
+    assert "Callback: not provided" in mail["text"]
+    assert "Rowan" not in repr(mail) and "555" not in mail["text"]
+
+
+@pytest.mark.asyncio
+async def test_m1_finalize_path_with_a_spoken_name_queues_unknown_caller(monkeypatch, tmp_path):
+    """Real finalize path: no contact and no CNAM, so the agent's spoken name is marked spoken."""
+    import hashlib
+
+    mod = _mod(monkeypatch, tmp_path)
+    seen = []
+    async with TestClient(TestServer(mod.make_app())) as client:
+        app = client.server.app
+
+        async def fake(job):
+            if job["kind"] == "gdit":
+                seen.append(job["payload"])
+            return True, "sent", False
+
+        _patch_ha(mod, "off", "Work")
+        mod._box(app)["senders"] = {"push": fake, "email": fake, "gdit": fake}
+        resp = await client.post("/api/agent/call", json={
+            "op": "final", "call_key": hashlib.sha256(b"m1-spoken").hexdigest()[:32], "kind": "message",
+            "caller_hint": CALLER, "fields": {"caller_name": SPOKEN, "reason": "pickup"},
+            "transcript": "Caller: Hi, please call me back about the fence."},
+            headers={"Authorization": f"Bearer {AGENT}"})
+        assert resp.status == 200
+        await mod.agent_tick(app)
+        assert len(seen) == 1
+        assert seen[0]["subject"].startswith("Call from unknown caller at ")
+        blob = repr(seen[0])
+        for word in ("Please", "fence", "back about"):
+            assert word not in blob, word
+
+
+def _age_job(outbox, jid, code=None):
+    import json
+    import time
+
+    data = json.loads(outbox.path.read_text(encoding="utf-8"))
+    job = data["jobs"][jid]
+    job["created_at"] = time.time() - 16 * 60
+    if code is not None:
+        job["last_code"] = code
+    outbox.path.write_text(json.dumps(data), encoding="utf-8")
+
+
+async def _stale_run(mod, monkeypatch, label, code=None):
+    calls = []
+
+    async def fake_service(session, domain, service, data=None, **kw):
+        calls.append((service, (data or {}).get("notification_id"), (data or {}).get("message", "")))
+        return 200, {}
+
+    monkeypatch.setattr(mod, "ha_call_service", fake_service)
+    async with TestClient(TestServer(mod.make_app())) as client:
+        app = client.server.app
+        mod._box(app)["session"] = _Session(200)
+        _patch_ha(mod, "hold", "Work")  # held: nothing is attempted
+        ref = await _finalize(mod, client, label)
+        await mod.agent_tick(app)
+        _c, outbox = mod.ensure_agent(app)
+        job = outbox.get(f"gdit:{ref}")
+        assert job is not None and job["status"] == "pending"
+        if code is None:
+            assert not job.get("last_code")
+        _age_job(outbox, f"gdit:{ref}", code)
+        await mod.agent_tick(app)
+        assert outbox.get(f"gdit:{ref}")["status"] == "expired"
+    return calls, mod
+
+
+@pytest.mark.asyncio
+async def test_la_aged_out_gdit_job_that_was_never_attempted_raises_no_alert(monkeypatch, tmp_path):
+    mod = _mod(monkeypatch, tmp_path)
+    calls, mod = await _stale_run(mod, monkeypatch, "stale-empty")
+    assert [c for c in calls if c[0] == "create" and c[1] == mod.GDIT_ALERT_ID] == []
+
+
+@pytest.mark.asyncio
+async def test_la_aged_out_gdit_job_after_a_relay_failure_still_alerts(monkeypatch, tmp_path):
+    mod = _mod(monkeypatch, tmp_path)
+    calls, mod = await _stale_run(mod, monkeypatch, "stale-relay", code="relay-not-configured")
+    creates = [c for c in calls if c[0] == "create" and c[1] == mod.GDIT_ALERT_ID]
+    assert creates and "relay-not-configured" in creates[-1][2]
+
+
+def test_la_stale_alert_code_maps_empty_to_stale(monkeypatch, tmp_path):
+    mod = _mod(monkeypatch, tmp_path)
+    for empty in ("", None, "   "):
+        assert mod.gdit_stale_alert_code(empty) == "stale"
+    assert mod.gdit_stale_alert_code("relay-pin") == "relay-pin"
+    assert mod.gdit_stale_alert_code("not_at_work") == "not_at_work"
