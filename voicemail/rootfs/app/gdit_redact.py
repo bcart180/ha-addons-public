@@ -1,11 +1,10 @@
-"""Redaction for the GDIT work notice (0.8.11, synopsis 0.9.5).
+"""Redaction helpers (0.8.11).  0.9.7: the GDIT notice no longer carries a synopsis.
 
-The notice carries a caller label, the callback number (added outside this
-module), the time, whether a voicemail was left, and one short neutral synopsis
-of at most 160 characters.  Everything caller-supplied passes through here, and
-the sender runs the same checks again on the finished text (defense in depth).
-When nothing safe is left the synopsis is FALLBACK_PURPOSE.  Full transcripts
-never go to GDIT.
+The GDIT notice now has the caller label, the callback number, the time, whether a
+voicemail was left, and one fixed line (CoS decision D-A, 2026-12-14); nothing the
+caller said is read.  The label check below still guards the name.  safe_purpose and
+the word lists stay as a hardened, tested filter for any other short caller-supplied
+text.  When nothing safe is left the line is FALLBACK_PURPOSE.
 
 Deny-list by design: a clause that mentions family, health or VA matters, the
 home address, money or accounts, or classified or government work is dropped
@@ -77,6 +76,26 @@ _STEMS = re.compile(
     r"lease|evict\w*|fees?|fines?|pension|retire\w*|tsp|ira|cac|deers|rapids|"
     r"doctor\w*|nurs\w*|clinic\w*|hospital\w*|surg\w*|appoint\w*|disab\w*|veteran\w*|anxi\w*|depress\w*|"
     r"trauma\w*|insur\w*|mortgag\w*|bank\w*|loan\w*|salar\w*|child\w*|famil\w*|spous\w*|wife\w*|husband\w*)\b", re.I)
+# 0.9.7 (SA L-2): residual classes.  Dotted acronyms (P.T.S.D.), hyphen splits (re-hab), money
+# shorthand (5k, 401k), drug names, and legal or personal-event words.  The text is also
+# tested squashed (dots between single letters and hyphens inside words removed), and
+# fully squashed (every non-alphanumeric removed) against a short list of long tokens.
+_DOTTED = re.compile(r"\b(?:[A-Za-z]\.){2,}[A-Za-z]?\b")
+_SPLIT = re.compile(r"(?<=[A-Za-z])[-\u2011]+(?=[A-Za-z])")
+_KMONEY = re.compile(r"\b\d+(?:\.\d+)?\s?(?:k|m|mm|grand)\b", re.I)
+_MORE = re.compile(
+    r"\b(?:dui|dwi|arrest\w*|police|jail|prison|funeral|death|died|dying|passed\s+away|affair|cheat\w*|"
+    r"abortion|miscarriage|bankrupt\w*|garnish\w*|foreclos\w*|repossess\w*|sertraline|trazodone|zoloft|"
+    r"prozac|xanax|adderall|lexapro|wellbutrin|mushrooms?|psychedelic\w*|session|"
+    r"oxycodone|hydrocodone|percocet|vicodin|ambien|ativan|valium|klonopin|gabapentin|lisinopril|"
+    r"metformin|ibuprofen|tramadol|fentanyl|morphine|cannabis|marijuana|weed|opioid\w*|methadone|"
+    r"buprenorphine|suboxone|naltrexone|antidepress\w*|lawsuit\w*|subpoena\w*|court|attorney\w*)\b", re.I)
+_SQUASHED_TOKENS = (
+    "ptsd", "rehab", "alcohol", "ketamine", "psych", "therap", "medic", "pharm", "prescri", "suicid",
+    "overdose", "xanax", "zoloft", "prozac", "adderall", "sertraline", "oxycodone", "percocet", "hydrocodone",
+    "arrest", "funeral", "divorce", "bankrupt", "hospital", "doctor", "diagnos", "counsel", "sober", "detox",
+)
+_SQUASH_ALNUM = re.compile(r"[^a-z0-9]+")
 _LABEL_OK = re.compile(r"^[A-Za-z][A-Za-z .'\-]{0,38}[A-Za-z.]$")
 
 
@@ -113,10 +132,31 @@ def extra_unsafe(text: str) -> bool:
     return bool(_NON_ASCII.search(t) or _NUMWORD_RUN.search(t) or _STEMS.search(t))
 
 
+def squash(text: str) -> str:
+    """Dotted acronyms and hyphen splits joined up: "P.T.S.D." -> "PTSD", "re-hab" -> "rehab"."""
+    t = _DOTTED.sub(lambda m: m.group(0).replace(".", ""), normalize(text))
+    return _SPLIT.sub("", t)
+
+
+def residual_unsafe(text: str) -> bool:
+    """0.9.7: the classes the word lists above miss, tested on the text and on squashed copies."""
+    t = normalize(text)
+    joined = squash(t)
+    if _KMONEY.search(t) or _MORE.search(t) or _MORE.search(joined) or _KMONEY.search(joined):
+        return True
+    if _STEMS.search(joined) or _NUMWORD_RUN.search(joined):
+        return True
+    flat = _SQUASH_ALNUM.sub("", t.lower())
+    return any(tok in flat for tok in _SQUASHED_TOKENS)
+
+
 def unsafe(text: str) -> bool:
     """True when the text mentions anything the GDIT notice must never carry."""
     t = normalize(text)
-    if extra_unsafe(t):
+    if extra_unsafe(t) or residual_unsafe(t):
+        return True
+    joined = squash(t)
+    if joined != t and (_WORDS.search(joined) or (_PRIVATE is not None and _PRIVATE.search(joined))):
         return True
     if _PRIVATE is not None and _PRIVATE.search(t):
         return True
@@ -208,15 +248,6 @@ def is_family_caller(name: str) -> bool:
     if not configured() or not n:
         return False
     return bool(_PRIVATE.search(n) or _FAMILY_WORDS.search(n))
-
-
-def mentions_name(text: str, name: str) -> bool:
-    """L-1: True when any name token (2+ letters, whole word, any case) of name is in text."""
-    hay = normalize(text)
-    for tok in re.findall(r"[A-Za-z][A-Za-z'\-]+", normalize(name)):
-        if len(tok) >= 2 and re.search(r"(?<!\w)%s(?!\w)" % re.escape(tok), hay, re.I):
-            return True
-    return False
 
 
 def label_is_safe(text: str) -> bool:
