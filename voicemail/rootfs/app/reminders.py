@@ -5,8 +5,9 @@ keeps a small JSON state file.  It knows nothing about Home Assistant, the
 Companion app, Telnyx or email, so the same module can drive any push channel
 (the server wires it to notify.<mobile_app>).
 
-* Badge: the number of calls that still need Bryson (triage 'action' or
-  'waiting').  Sent silently whenever it changes.
+* Badge: the number of calls in triage 'action' (Needs action), the same
+  number the panel badge and Home Base chip show (0.9.10; before, 'action'
+  plus 'waiting').  Sent silently whenever it changes.
 * Reminder: a call that arrived after reminders were switched on and is still
   unhandled gets its notification re-sent (same tag, so it replaces rather
   than stacks): 2 hours after the call, then at 09:00 and 18:00 ET, at most
@@ -56,8 +57,12 @@ def needs_bryson(item: dict, now: datetime | None = None) -> bool:
 
 
 def badge_count(items: list[dict], now: datetime | None = None) -> int:
+    """0.9.10: every badge (iPhone app icon, sensor badge attribute, panel badge,
+    Home Base chip) shows the Needs action count only.  Waiting calls are not
+    counted.  The 0.9.9 fixed cutoff still applies through triage_bucket."""
     clock = now or datetime.now(timezone.utc)
-    return sum(1 for item in items if isinstance(item, dict) and needs_bryson(item, clock))
+    return sum(1 for item in items
+               if isinstance(item, dict) and inbox_store.triage_bucket(item, clock) == "action")
 
 
 def in_send_window(ts: float) -> bool:

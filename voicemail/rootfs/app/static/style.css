@@ -62,6 +62,9 @@ button, input, select { font: inherit; color: inherit; }
 }
 .vm-nav h1 {
   flex: 1;
+  /* 0.9.10: in Edit mode the wider "Done" button squeezed the title so the
+     badge wrapped under it at 390 px.  Keep title and badge on one line. */
+  white-space: nowrap;
   margin: 0;
   font-size: 28px;
   font-weight: 600;
