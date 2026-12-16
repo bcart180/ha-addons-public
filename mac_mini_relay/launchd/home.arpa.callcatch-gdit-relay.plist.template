@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>home.arpa.callcatch-gdit-relay</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>REPLACE_HOME/house-services/callcatch-relay/callcatch_gdit_relay.py</string>
+    <string>REPLACE_HOME/.config/callcatch-relay/config.json</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>Umask</key><integer>63</integer>
+  <key>StandardOutPath</key><string>REPLACE_HOME/Library/Logs/callcatch-gdit-relay.launchd.log</string>
+  <key>StandardErrorPath</key><string>REPLACE_HOME/Library/Logs/callcatch-gdit-relay.launchd.log</string>
+</dict>
+</plist>

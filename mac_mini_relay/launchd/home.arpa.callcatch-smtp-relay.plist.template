@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>home.arpa.callcatch-smtp-relay</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>REPLACE_HOME/house-services/callcatch-relay/callcatch_smtp_relay.py</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RELAY_BIND</key><string>REPLACE_MAC_MINI_LAN_IPV4</string>
+    <key>RELAY_PORT</key><string>1026</string>
+    <key>RELAY_ALLOW</key><string>REPLACE_HA_HOST_LAN_IPV4</string>
+    <key>RELAY_TARGET_PORT</key><string>1025</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>Umask</key><integer>63</integer>
+  <key>StandardErrorPath</key><string>REPLACE_HOME/Library/Logs/callcatch-smtp-relay.log</string>
+</dict>
+</plist>
