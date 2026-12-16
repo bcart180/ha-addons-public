@@ -495,3 +495,22 @@ def test_l2_parallel_requests_cannot_overshoot_the_hourly_cap(tmp_path):
     assert results["a"][:2] == (200, "sent")
     assert results["b"][:2] == (429, "rate-limited")
     assert len(calls) == 1
+
+
+def test_ri1_unexpected_sender_exception_releases_the_in_flight_slot(tmp_path):
+    calls = []
+
+    def boom(subject, text, body_html):
+        calls.append(subject)
+        if len(calls) == 1:
+            raise RuntimeError("unexpected")
+        return True, "sent"
+
+    r = relay.Relay(TOKEN.encode(), str(tmp_path / "state.json"), boom)
+    status, code, _ = r.handle(raw(notice()), KEY)
+    assert status == 502 and code == "send-error-RuntimeError"
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert all(v.get("status") != "sending" for v in state["keys"].values())
+    # The same notice can be retried at once instead of waiting out INFLIGHT_S.
+    assert r.handle(raw(notice()), KEY)[:2] == (200, "sent")
+    assert len(calls) == 2
