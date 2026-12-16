@@ -870,6 +870,15 @@ def _ingress_user_id(request: web.Request) -> str:
     )
 
 
+def deny_fetch_site_required(request: web.Request) -> web.Response | None:
+    """0.9.9 (SA info): for clear_one and test_send, Sec-Fetch-Site must be present and be
+    same-origin or none.  A missing header is refused."""
+    site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if site not in ("same-origin", "none"):
+        return web.json_response({"ok": False, "error": "fetch-site-required"}, status=403)
+    return None
+
+
 def deny_mutation(request: web.Request) -> web.Response | None:
     """Gate clear/play/mark_heard to authenticated Supervisor ingress sessions."""
     denied = deny_client(request)
@@ -1105,7 +1114,7 @@ async def _after_change(app: web.Application) -> bool:
 
 
 async def api_clear_one(request: web.Request) -> web.Response:
-    denied = deny_mutation(request)
+    denied = deny_mutation(request) or deny_fetch_site_required(request)
     if denied:
         return denied
     body = await request.json()
@@ -3025,12 +3034,34 @@ def _test_limits_path() -> pathlib.Path:
     return data_dir() / TEST_SEND_FILE
 
 
+class TestLimitStateBad(Exception):
+    """The rate-limit file exists but cannot be trusted."""
+
+
 def _test_limits_read() -> dict:
+    """{} when the file does not exist yet.  Raises TestLimitStateBad when it exists but is
+    unreadable, not a JSON object, or holds a value that is not a finite non-negative number."""
+    import math
+
+    path = _test_limits_path()
     try:
-        data = json.loads(_test_limits_path().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
+    except (OSError, UnicodeDecodeError) as exc:
+        raise TestLimitStateBad() from exc
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise TestLimitStateBad() from exc
+    if not isinstance(data, dict):
+        raise TestLimitStateBad()
+    for key, value in data.items():
+        if key not in TEST_SEND_KINDS or isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TestLimitStateBad()
+        if not math.isfinite(value) or value < 0:
+            raise TestLimitStateBad()
+    return data
 
 
 def test_email_payload() -> dict:
@@ -3069,7 +3100,7 @@ async def api_test_send(request: web.Request) -> web.Response:
     Logs carry the kind and a code only."""
     import time
 
-    denied = deny_mutation(request)
+    denied = deny_mutation(request) or deny_fetch_site_required(request)
     if denied:
         return denied
     try:
@@ -3092,10 +3123,16 @@ async def api_test_send(request: web.Request) -> web.Response:
     else:
         if not GDIT_WORK_COPY:
             return reply(409, False, "gdit-disabled")
+    # L-1: the admin test obeys the notify dry-run/hold switch like every other send.
+    if await notify_gate(request.app) != "send":
+        return reply(409, False, "notify-held")
 
     async with _TEST_SEND_LOCK:
         now = time.time()
-        limits = _test_limits_read()
+        try:
+            limits = _test_limits_read()
+        except TestLimitStateBad:
+            return reply(409, False, "rate-limit-state-bad")
         last = float(limits.get(kind) or 0)
         if now - last < TEST_SEND_INTERVAL_S:
             return reply(429, False, "rate-limited", retry_after_s=int(TEST_SEND_INTERVAL_S - (now - last)))

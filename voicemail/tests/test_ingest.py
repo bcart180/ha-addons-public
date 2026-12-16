@@ -54,7 +54,7 @@ def _options(**extra):
 class _Req:
     def __init__(self, body):
         self.remote = "172.30.32.2"
-        self.headers = {"X-Remote-User-Id": "user-555"}
+        self.headers = {"X-Remote-User-Id": "user-555", "Sec-Fetch-Site": "same-origin"}
         self._body = body
         self.app = {}
 

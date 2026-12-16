@@ -31,6 +31,11 @@ def _load_server(monkeypatch):
     spec.loader.exec_module(mod)
     mod.ALLOW = ["172.30.0.0/16"]
     mod.SUPERVISOR_INGRESS_IP = "172.30.32.2"
+
+    async def gate(_app):
+        return "send"
+
+    mod.notify_gate = gate
     mod.MAIL_TO = "owner@protonmail.com"
     return mod, pathlib.Path(tmp)
 
@@ -38,7 +43,8 @@ def _load_server(monkeypatch):
 class _Req:
     def __init__(self, body, remote="172.30.32.2", headers=None):
         self.remote = remote
-        self.headers = {"X-Remote-User-Id": "admin-1"} if headers is None else headers
+        self.headers = ({"X-Remote-User-Id": "admin-1", "Sec-Fetch-Site": "same-origin"}
+                        if headers is None else headers)
         self.method = "POST"
         self._body = body
         self.app = {}
@@ -281,3 +287,55 @@ def test_only_the_test_path_passes_ignore_work_zone():
     assert "ignore_work_zone=True" in src[start:end]
     param = inspect.signature(gdit_relay.relay_sender).parameters["ignore_work_zone"]
     assert param.kind is inspect.Parameter.KEYWORD_ONLY and param.default is False
+
+
+@pytest.mark.asyncio
+async def test_l1_test_send_refused_unless_notify_gate_sends(monkeypatch):
+    mod, tmp = _load_server(monkeypatch)
+    sender = _Sender()
+    monkeypatch.setattr(mod.smtp_send, "smtp_sender", lambda cfg, to: sender)
+    monkeypatch.setattr(mod, "mail_ready", lambda: True)
+    mod.MAIL_BACKEND = "smtp"
+    for state in ("dry_run", "hold"):
+        async def gate(_app, state=state):
+            return state
+
+        monkeypatch.setattr(mod, "notify_gate", gate)
+        r = await mod.api_test_send(_Req({"kind": "email"}))
+        assert r.status == 409 and _body(r)["code"] == "notify-held"
+    assert sender.calls == [] and not (tmp / mod.TEST_SEND_FILE).exists()
+
+
+@pytest.mark.asyncio
+async def test_l2_bad_rate_limit_file_refuses_and_is_not_reset(monkeypatch):
+    mod, tmp = _load_server(monkeypatch)
+    sender = _Sender()
+    monkeypatch.setattr(mod.smtp_send, "smtp_sender", lambda cfg, to: sender)
+    monkeypatch.setattr(mod, "mail_ready", lambda: True)
+    mod.MAIL_BACKEND = "smtp"
+    path = tmp / mod.TEST_SEND_FILE
+    for bad in ("{broken", "[]", '{"email": "soon"}', '{"email": true}', '{"email": -5}', '{"push": 1}'):
+        path.write_text(bad)
+        r = await mod.api_test_send(_Req({"kind": "email"}))
+        assert r.status == 409 and _body(r)["code"] == "rate-limit-state-bad", bad
+        assert path.read_text() == bad
+    assert sender.calls == []
+    path.unlink()
+    r = await mod.api_test_send(_Req({"kind": "email"}))
+    assert r.status == 200 and len(sender.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_site_required_for_test_send_and_clear_one(monkeypatch):
+    mod, _ = _load_server(monkeypatch)
+    missing = {"X-Remote-User-Id": "admin-1"}
+    r = await mod.api_test_send(_Req({"kind": "email"}, headers=missing))
+    assert r.status == 403 and _body(r)["error"] == "fetch-site-required"
+    r = await mod.api_clear_one(_Req({"voicemail_id": "pa-cc-none1"}, headers=missing))
+    assert r.status == 403 and _body(r)["error"] == "fetch-site-required"
+    for site in ("same-origin", "none"):
+        h = {"X-Remote-User-Id": "admin-1", "Sec-Fetch-Site": site}
+        assert mod.deny_fetch_site_required(_Req({}, headers=h)) is None
+    for site in ("cross-site", "same-site", ""):
+        h = {"X-Remote-User-Id": "admin-1", "Sec-Fetch-Site": site}
+        assert mod.deny_fetch_site_required(_Req({}, headers=h)).status == 403
