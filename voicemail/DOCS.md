@@ -645,3 +645,15 @@ The username and password come from Bridge, Mailbox details (not the Proton acco
 - **Gate:** every badge, reminder and clear send waits behind `input_boolean.callcatch_notify_dry_run`, the same as every other push.
 - **State:** `/data/callcatch/reminders.json`.  Delete it to reset (the next start treats every call as old).
 - **Sensor self-heal:** CallCatch republishes `sensor.inbound_voicemails` within 60 s if the sensor is missing or another writer overwrote it.  The sensor's `publisher` attribute is the CallCatch version.
+
+## Admin test sends (0.9.9)
+
+`POST /api/test_send` with JSON `{"kind": "email"}` or `{"kind": "gdit"}`. It uses the same admin gate as `/api/clear_one`: the request must come through Supervisor ingress, carry the signed-in HA user, and not be cross-site.
+
+- `email`: sends one fixed message with subject `CallCatch TEST` to the configured `mail_to`. It is refused with `backend-not-smtp` unless `mail_backend` is `smtp`, and with the smtp problem code when smtp is not ready.
+- `gdit`: sends one notice in the fixed GDIT shape with the `TEST:` prefix, label `unknown caller`, callback `(555) 555-0100` (the shape check refuses area codes starting with 0 or 1, so `(000) 000-0000` cannot be used), the current time, `Voicemail left: No` and the fixed line. It goes through the Mac mini relay. It is refused with `gdit-disabled` while `gdit_work_copy` is off. The admin test skips only the Work-zone gate, so it can be delivered while Bryson is away from the Work zone. It does this through the keyword-only `ignore_work_zone=True` switch of `relay_sender`, which only the test path passes. Real-call notices keep the Work-zone gate unchanged and are still `not_at_work` when Bryson is away. Every other guard stays: admin auth, the rate limit, the stale check, the pinned recipient, the fixed shape, the relay token and certificate pin, and the relay's own checks.
+- Each kind is limited to one attempt per 10 minutes (429 `rate-limited`). The limit is saved in `/data/callcatch/test_send_limits.json`.
+- Both `/api/test_send` and `/api/clear_one` require a `Sec-Fetch-Site` header of `same-origin` or `none`. A request without that header is refused with 403 `fetch-site-required`. A browser on the panel sends it; a script or API client must add `Sec-Fetch-Site: same-origin` itself.
+- `test_send` refuses with 409 `notify-held` unless `input_boolean.callcatch_notify_dry_run` is off (the notify gate is "send").
+- `test_send` refuses with 409 `rate-limit-state-bad` if `/data/callcatch/test_send_limits.json` exists but cannot be read or parsed, or holds a non-numeric value. The file is left as it is.
+- The response is `{"ok", "kind", "code"}` plus `ref` for gdit. The log line is `test_send kind=<kind> code=<code>` only.

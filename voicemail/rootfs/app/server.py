@@ -49,7 +49,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.9.8"
+VERSION = "0.9.9"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -870,6 +870,15 @@ def _ingress_user_id(request: web.Request) -> str:
     )
 
 
+def deny_fetch_site_required(request: web.Request) -> web.Response | None:
+    """0.9.9 (SA info): for clear_one and test_send, Sec-Fetch-Site must be present and be
+    same-origin or none.  A missing header is refused."""
+    site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if site not in ("same-origin", "none"):
+        return web.json_response({"ok": False, "error": "fetch-site-required"}, status=403)
+    return None
+
+
 def deny_mutation(request: web.Request) -> web.Response | None:
     """Gate clear/play/mark_heard to authenticated Supervisor ingress sessions."""
     denied = deny_client(request)
@@ -1105,7 +1114,7 @@ async def _after_change(app: web.Application) -> bool:
 
 
 async def api_clear_one(request: web.Request) -> web.Response:
-    denied = deny_mutation(request)
+    denied = deny_mutation(request) or deny_fetch_site_required(request)
     if denied:
         return denied
     body = await request.json()
@@ -2825,6 +2834,11 @@ async def on_startup(app: web.Application) -> None:
             purged = 0
         if purged:
             log.info("removed %d stored row(s) with no caller speech (rule 2026-12-11)", purged)
+    try:
+        cutoff = inbox_store.load_or_create_badge_cutoff(data_dir())
+        log.info("badge cutoff fixed at %s (calls before it stay older)", cutoff.isoformat())
+    except Exception as exc:  # noqa: BLE001 - never block startup
+        log.warning("badge cutoff not loaded: %s", type(exc).__name__)
     clear_pending_gdit_if_disabled(app)
     scrubbed = ensure_agent(app)[1].scrub_closed_gdit()
     if scrubbed:
@@ -3005,6 +3019,144 @@ async def api_contacts_upload(request: web.Request) -> web.Response:
     return web.json_response({"ok": state == "ok", **snap}, status=200 if state == "ok" else 422)
 
 
+# --------------------------------------------------------------------------
+# 0.9.9: admin-only test sends (Phase B checks), one fixed PII-free message per call.
+# --------------------------------------------------------------------------
+
+TEST_SEND_KINDS = ("email", "gdit")
+TEST_SEND_INTERVAL_S = 600
+TEST_SEND_FILE = "test_send_limits.json"
+TEST_GDIT_CALLBACK = "+15555550100"  # reserved 555-01xx test number; (000) is refused by the shape check
+_TEST_SEND_LOCK = asyncio.Lock()
+
+
+def _test_limits_path() -> pathlib.Path:
+    return data_dir() / TEST_SEND_FILE
+
+
+class TestLimitStateBad(Exception):
+    """The rate-limit file exists but cannot be trusted."""
+
+
+def _test_limits_read() -> dict:
+    """{} when the file does not exist yet.  Raises TestLimitStateBad when it exists but is
+    unreadable, not a JSON object, or holds a value that is not a finite non-negative number."""
+    import math
+
+    path = _test_limits_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as exc:
+        raise TestLimitStateBad() from exc
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise TestLimitStateBad() from exc
+    if not isinstance(data, dict):
+        raise TestLimitStateBad()
+    for key, value in data.items():
+        if key not in TEST_SEND_KINDS or isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TestLimitStateBad()
+        if not math.isfinite(value) or value < 0:
+            raise TestLimitStateBad()
+    return data
+
+
+def test_email_payload() -> dict:
+    text = "CallCatch TEST\n\nThis is a test of the CallCatch email route. No call was received."
+    return {
+        "to": [MAIL_TO] if MAIL_TO else [],
+        "subject": "CallCatch TEST",
+        "text": text,
+        "html": "<p>CallCatch TEST</p><p>This is a test of the CallCatch email route. No call was received.</p>",
+        "category": notify_send.CATEGORY,
+    }
+
+
+def test_gdit_ref(now: float) -> str:
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    n = int(now)
+    out = ""
+    for _ in range(4):
+        out = alphabet[n % 36] + out
+        n //= 36
+    return "CC-T" + out
+
+
+def test_gdit_payload(now: float) -> tuple[str, dict]:
+    ref = test_gdit_ref(now)
+    row = {"ref": ref, "created_at": now, "fields": {"callback_number": TEST_GDIT_CALLBACK}}
+    return ref, notify_render.gdit_email(row, test=True)
+
+
+async def api_test_send(request: web.Request) -> web.Response:
+    """POST /api/test_send {"kind": "email"|"gdit"}.  Same admin gate as /api/clear_one.
+
+    email: one "CallCatch TEST" message to mail_to, only through the smtp backend.
+    gdit: one TEST: notice in the fixed GDIT shape through the Mac mini relay; refused while
+    gdit_work_copy is off.  The Work-zone gate is skipped for this admin test only.  One per kind per 10 minutes.
+    Logs carry the kind and a code only."""
+    import time
+
+    denied = deny_mutation(request) or deny_fetch_site_required(request)
+    if denied:
+        return denied
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = None
+    kind = body.get("kind") if isinstance(body, dict) else None
+    if kind not in TEST_SEND_KINDS:
+        return web.json_response({"ok": False, "error": "kind must be email or gdit"}, status=400)
+
+    def reply(status: int, ok: bool, code: str, **extra: Any) -> web.Response:
+        log.info("test_send kind=%s code=%s", kind, code)
+        return web.json_response({"ok": ok, "kind": kind, "code": code, **extra}, status=status)
+
+    if kind == "email":
+        if MAIL_BACKEND != "smtp":
+            return reply(409, False, "backend-not-smtp")
+        if not mail_ready():
+            return reply(503, False, SMTP.problem() or "mail-not-ready")
+    else:
+        if not GDIT_WORK_COPY:
+            return reply(409, False, "gdit-disabled")
+    # L-1: the admin test obeys the notify dry-run/hold switch like every other send.
+    if await notify_gate(request.app) != "send":
+        return reply(409, False, "notify-held")
+
+    async with _TEST_SEND_LOCK:
+        now = time.time()
+        try:
+            limits = _test_limits_read()
+        except TestLimitStateBad:
+            return reply(409, False, "rate-limit-state-bad")
+        last = float(limits.get(kind) or 0)
+        if now - last < TEST_SEND_INTERVAL_S:
+            return reply(429, False, "rate-limited", retry_after_s=int(TEST_SEND_INTERVAL_S - (now - last)))
+        limits[kind] = now
+        _test_limits_path().parent.mkdir(parents=True, exist_ok=True)
+        inbox_store.atomic_write_bytes(_test_limits_path(), json.dumps(limits).encode("utf-8"))
+        try:
+            os.chmod(_test_limits_path(), 0o600)
+        except OSError:
+            pass
+
+        if kind == "email":
+            sender = smtp_send.smtp_sender(SMTP, MAIL_TO)
+            ok, code, _retry = await sender({"ref": "", "payload": test_email_payload()})
+            return reply(200 if ok else 502, ok, code)
+
+        ref, payload = test_gdit_payload(now)
+        # Admin test: skip only the Work-zone gate (decision 2026-12-15 20:48 ET).
+        sender = gdit_relay.relay_sender(lambda: _box(request.app).get("session"), GDIT_RELAY,
+                                         presence_check=None, ignore_work_zone=True)
+        ok, code, _retry = await sender({"ref": ref, "created_at": now, "payload": payload})
+        return reply(200 if ok else 502, ok, code, ref=ref)
+
+
 def make_app() -> web.Application:
     app = web.Application(client_max_size=40 * 1024 * 1024, middlewares=[security_headers])
     app[RT] = {}
@@ -3013,6 +3165,7 @@ def make_app() -> web.Application:
     app.router.add_get("/api/voicemails", api_voicemails)
     app.router.add_post("/api/ingest", api_ingest)
     app.router.add_post("/api/clear_one", api_clear_one)
+    app.router.add_post("/api/test_send", api_test_send)
     app.router.add_post("/api/clear_all", api_clear_all)
     app.router.add_post("/api/mark_heard", api_mark_heard)
     app.router.add_post("/api/request_callback", api_request_callback)

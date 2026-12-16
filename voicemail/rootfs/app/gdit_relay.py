@@ -111,23 +111,31 @@ class Config:
 def relay_sender(get_session: Callable[[], Any], cfg: Config,
                  presence_check: Callable[[], Awaitable[tuple[str | None, object | None]]] | None,
                  recipient: str = gdit_copy.GDIT_RECIPIENT,
+                 *,
+                 ignore_work_zone: bool = False,
                  ) -> Callable[[dict], Awaitable[tuple[bool, str, bool]]]:
     """Outbox sender for kind "gdit".  Order of checks, all fail closed:
 
     stale (15 min) -> at work (re-read now) -> pinned recipient and clean body -> relay configured -> POST.
+
+    0.9.9: ignore_work_zone is a keyword-only switch for the admin test send (POST /api/test_send,
+    kind=gdit) only.  When True, the Work-zone read is skipped.  Every other check stays.  The
+    real-call outbox sender never passes it, and a job cannot set it.
     """
+    skip_zone = ignore_work_zone is True
 
     async def send(job: dict) -> tuple[bool, str, bool]:
         if gdit_copy.job_is_stale(job):
             return False, "stale", False
-        if presence_check is None:
-            return False, "work_unknown", False
-        snapshot = await presence_check()
-        if not isinstance(snapshot, (tuple, list)) or len(snapshot) != 2:
-            return False, "work_unknown", False
-        reason = gdit_copy.work_gate(True, snapshot[0], snapshot[1])
-        if reason != "ok":
-            return False, reason, False
+        if not skip_zone:
+            if presence_check is None:
+                return False, "work_unknown", False
+            snapshot = await presence_check()
+            if not isinstance(snapshot, (tuple, list)) or len(snapshot) != 2:
+                return False, "work_unknown", False
+            reason = gdit_copy.work_gate(True, snapshot[0], snapshot[1])
+            if reason != "ok":
+                return False, reason, False
         if notify_send.parse_gdit_recipient(recipient) != gdit_copy.GDIT_RECIPIENT:
             return False, "blocked-address", False
         body = notify_send.build_gdit_body(dict(job.get("payload") or {}), recipient)

@@ -28,9 +28,10 @@ def test_bucket_action_for_fresh_callback():
 
 
 def test_bucket_older_after_stale_days():
+    """0.9.9: no running aging.  Without a fixed cutoff an old call still needs action."""
+    inbox_store.set_badge_cutoff(None)
     old = row(inbox_store.STALE_DAYS + 1, followup_state="needs_callback")
-    assert inbox_store.triage_bucket(old, NOW) == "older"
-    assert inbox_store.actionable_needs_callback(old, NOW) is False
+    assert inbox_store.triage_bucket(old, NOW) == "action"
 
 
 def test_bucket_waiting_handled_spam():
@@ -67,7 +68,7 @@ def test_sensor_state_counts():
         assert key in attrs
     assert attrs["waiting"] == 1
     assert attrs["handled"] == 1
-    assert attrs["older"] == 1
+    assert attrs["older"] == 0 and attrs["needs_action"] == 2  # 0.9.9: the 30-day call still needs action
     assert attrs["last_call_at"]
 
 
