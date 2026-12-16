@@ -406,8 +406,64 @@ def is_stale(item: dict, now: datetime | None = None) -> bool:
     return age is not None and age > STALE_DAYS
 
 
+# 0.9.9 (CoS decision 2026-12-15 20:29 ET): calls stay on the badge until they are marked handled;
+# there is no more 14-day aging.  Calls that had ALREADY aged out when 0.9.9 first started stay
+# excluded: the cutoff is fixed once, at that first start, as (start time - 14 days), and saved in
+# BADGE_CUTOFF_FILE.  An unhandled call dated before the cutoff stays "older".
+BADGE_CUTOFF_FILE = "badge_aging_cutoff.json"
+_BADGE_CUTOFF: "datetime | None" = None
+
+
+def set_badge_cutoff(cutoff: "datetime | None") -> None:
+    global _BADGE_CUTOFF
+    _BADGE_CUTOFF = cutoff
+
+
+def badge_cutoff() -> "datetime | None":
+    return _BADGE_CUTOFF
+
+
+def load_or_create_badge_cutoff(directory: pathlib.Path, now: "datetime | None" = None) -> datetime:
+    """Read the saved cutoff, or fix it once as now - 14 days and save it (mode 600)."""
+    from datetime import timedelta
+
+    path = pathlib.Path(directory) / BADGE_CUTOFF_FILE
+    if path.exists():
+        # A saved cutoff is never moved.  If it cannot be read, fail closed: exclude every
+        # dated call older than 14 days at this start rather than bring aged-out calls back.
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            cutoff = _parse_iso(saved.get("cutoff")) if isinstance(saved, dict) else None
+        except (OSError, ValueError):
+            cutoff = None
+        if cutoff is None:
+            cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=STALE_DAYS)
+        set_badge_cutoff(cutoff)
+        return cutoff
+    clock = now or datetime.now(timezone.utc)
+    cutoff = clock - timedelta(days=STALE_DAYS)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(path, json.dumps({"cutoff": cutoff.isoformat(), "fixed_at": clock.isoformat()}).encode("utf-8"))
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    set_badge_cutoff(cutoff)
+    return cutoff
+
+
+def aged_out_before_cutoff(item: dict) -> bool:
+    """True for a call dated before the fixed cutoff (it had aged out before 0.9.9)."""
+    if _BADGE_CUTOFF is None:
+        return False
+    when = _parse_iso(item.get("date"))
+    return when is not None and when < _BADGE_CUTOFF
+
+
 def triage_bucket(item: dict, now: datetime | None = None) -> str:
-    """action | waiting | handled | spam | older. Display only; stored state is untouched."""
+    """action | waiting | handled | spam | older. Display only; stored state is untouched.
+
+    0.9.9: "older" only for calls dated before the fixed cutoff; no running 14-day aging."""
     state = effective_followup(item, now)
     if state == "spam" or str(item.get("trust_verdict") or "") == "blocked":
         return "spam"
@@ -418,7 +474,7 @@ def triage_bucket(item: dict, now: datetime | None = None) -> str:
     if call_summary.alert_silent(item):
         return "handled"
     # new, needs_callback, failed and anything unknown ask for a decision.
-    if is_stale(item, now):
+    if aged_out_before_cutoff(item):
         return "older"
     return "action"
 
@@ -444,10 +500,12 @@ def no_caller_speech_row(item: dict) -> bool:
 
 
 def actionable_needs_callback(item: dict, now: datetime | None = None) -> bool:
-    """Badge count: needs_callback, excluding hangup and spam."""
+    """needs_callback, excluding hangup and spam.
+
+    0.9.9: no running 14-day aging; only calls dated before the fixed cutoff are excluded."""
     if call_summary.alert_silent(item):
         return False
-    if is_stale(item, now):
+    if aged_out_before_cutoff(item):
         return False
     return effective_followup(item, now) == "needs_callback"
 

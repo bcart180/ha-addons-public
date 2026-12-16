@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.9 — 2026-12-15
+
+Chief of Staff decision (2026-12-15 20:29 ET).
+
+- **Calls stay on the badge until they are marked handled.**  The 14-day aging rule is gone: an unhandled call no longer moves to "Older" after 14 days, in the badge, the triage counts or the panel.
+- **Calls that had already aged out stay excluded.**  On its first start, 0.9.9 saves a fixed cutoff in /data/callcatch/badge_aging_cutoff.json, equal to that start time minus 14 days.  An unhandled call dated before the cutoff stays "Older".  Restarts and later starts reuse the saved cutoff, so it never moves.  The calls from 2026-12-01 that aged out on 2026-12-15 stay excluded.
+- **Persistent reminders follow the same rule.**  A tracked call's notification is cleared only when the call is marked handled or otherwise leaves the badge, not because it passed 14 days.  Calls before the cutoff are not tracked or reminded.
+- The sensor needs_callback count follows the same rule.
+- No permission, port, email-route or Telnyx change.
+
 ## 0.9.8 — 2026-12-14
 
 Security Audit findings from the 0.9.7 gate.  gdit_work_copy stays off.

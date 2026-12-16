@@ -49,7 +49,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.9.8"
+VERSION = "0.9.9"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -2825,6 +2825,11 @@ async def on_startup(app: web.Application) -> None:
             purged = 0
         if purged:
             log.info("removed %d stored row(s) with no caller speech (rule 2026-12-11)", purged)
+    try:
+        cutoff = inbox_store.load_or_create_badge_cutoff(data_dir())
+        log.info("badge cutoff fixed at %s (calls before it stay older)", cutoff.isoformat())
+    except Exception as exc:  # noqa: BLE001 - never block startup
+        log.warning("badge cutoff not loaded: %s", type(exc).__name__)
     clear_pending_gdit_if_disabled(app)
     scrubbed = ensure_agent(app)[1].scrub_closed_gdit()
     if scrubbed:
