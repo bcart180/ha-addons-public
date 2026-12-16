@@ -348,7 +348,14 @@ class Relay:
                 return 429, "rate-limited", ref
             data["keys"][key] = {"status": "sending", "at": now, "body": digest}
             self._save(data)
-        ok, code = self.sender(body["subject"], body["text"], body["html"])
+        try:
+            ok, code = self.sender(body["subject"], body["text"], body["html"])
+        except Exception as exc:  # noqa: BLE001 - R-I1: release the in-flight slot, then fail closed
+            with self.lock:
+                data = self._load()
+                data["keys"].pop(key, None)
+                self._save(data)
+            return 502, "send-error-" + type(exc).__name__, ref
         with self.lock:
             data = self._load()
             if ok:
