@@ -1,0 +1,13 @@
+{
+  "bind": "REPLACE_MAC_MINI_LAN_IPV4",
+  "port": 8443,
+  "allow": ["REPLACE_HA_HOST_LAN_IPV4"],
+  "cert": "REPLACE_HOME/.config/callcatch-relay/relay.crt",
+  "key": "REPLACE_HOME/.config/callcatch-relay/relay.key",
+  "token_file": "REPLACE_HOME/.config/callcatch-relay/token",
+  "bridge_port": 1025,
+  "bridge_pin": "REPLACE_BRIDGE_CERT_SHA256",
+  "bridge_env": "REPLACE_HOME/.config/proton-bridge.env",
+  "state_file": "REPLACE_HOME/.config/callcatch-relay/idempotency.json",
+  "log_file": "REPLACE_HOME/Library/Logs/callcatch-gdit-relay.log"
+}
