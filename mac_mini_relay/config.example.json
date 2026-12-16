@@ -6,6 +6,7 @@
   "key": "REPLACE_HOME/.config/callcatch-relay/relay.key",
   "token_file": "REPLACE_HOME/.config/callcatch-relay/token",
   "bridge_port": 1025,
+  "from_addr": "REPLACE_PROTON_BRIDGE_ADDRESS",
   "bridge_pin": "REPLACE_BRIDGE_CERT_SHA256",
   "bridge_env": "REPLACE_HOME/.config/proton-bridge.env",
   "state_file": "REPLACE_HOME/.config/callcatch-relay/idempotency.json",

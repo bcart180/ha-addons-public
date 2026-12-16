@@ -4,8 +4,8 @@
 # What it does: only traffic TO 10.0.1.72 (the Mac mini LAN address) on TCP 8443 and 1026 is
 # touched.  From 10.0.1.25 (the Home Assistant host) it passes; from any other address it is
 # dropped.  SSH, screen sharing, Proton Bridge on 127.0.0.1, the spelling bridge and every
-# other port and address are not matched by these rules.  The rules are on interface en0 only,
-# so loopback is never affected.
+# other port and address are not matched by these rules.  The rules name no interface (SA L-1), so
+# they apply whichever interface carries the LAN; loopback traffic never targets 10.0.1.72.
 
 set -u
 ANCHOR_NAME="home.arpa.callcatch"
@@ -26,10 +26,10 @@ fail() { echo "FAIL: $*"; exit 1; }
 [ -f "$SRC_ANCHOR" ] || fail "anchor source not found: $SRC_ANCHOR"
 [ -f "$PFCONF" ] || fail "$PFCONF not found"
 
-# Safety check on the anchor: every rule must be inbound TCP on en0 to 10.0.1.72 port 8443 or 1026.
+# Safety check on the anchor: every rule must be inbound TCP to 10.0.1.72 port 8443 or 1026.
 RULES_IN="$(grep -v '^[[:space:]]*#' "$SRC_ANCHOR" | grep -E '^[[:space:]]*(pass|block)')"
 [ -n "$RULES_IN" ] || fail "anchor has no rules; nothing changed"
-BAD="$(printf '%s\n' "$RULES_IN" | grep -Ev '^(block drop in quick|pass in quick) on en0 proto tcp from (! )?[^ ]+ to \$mini port \{ 8443, 1026 \}( flags S/SA keep state)?$' || true)"
+BAD="$(printf '%s\n' "$RULES_IN" | grep -Ev '^(block drop in quick|pass in quick) proto tcp from (! )?[^ ]+ to \$mini port \{ 8443, 1026 \}( flags S/SA keep state)?$' || true)"
 [ -z "$BAD" ] || fail "anchor contains a rule outside 'to 10.0.1.72 port { 8443, 1026 }'; nothing changed"
 grep -q '^mini = "10.0.1.72"' "$SRC_ANCHOR" || fail "anchor mini address is not 10.0.1.72; nothing changed"
 grep -q '^ha_host = "10.0.1.25"' "$SRC_ANCHOR" || fail "anchor HA address is not 10.0.1.25; nothing changed"
@@ -103,8 +103,8 @@ LD="$(launchctl print system/"$LABEL" >/dev/null 2>&1 && echo loaded || echo mis
 echo "LaunchDaemon: $LD"
 
 OK=1
-echo "$RULES" | grep -q 'block drop in quick on en0 inet proto tcp from ! 10.0.1.25 to 10.0.1.72 port' || OK=0
-echo "$RULES" | grep -q 'pass in quick on en0 inet proto tcp from 10.0.1.25 to 10.0.1.72 port' || OK=0
+echo "$RULES" | grep -q 'block drop in quick inet proto tcp from ! 10.0.1.25 to 10.0.1.72 port' || OK=0
+echo "$RULES" | grep -q 'pass in quick inet proto tcp from 10.0.1.25 to 10.0.1.72 port' || OK=0
 echo "$STATUS" | grep -q 'Enabled' || OK=0
 [ "$LD" = "loaded" ] || OK=0
 if [ "$OK" = "1" ]; then

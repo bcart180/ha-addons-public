@@ -42,8 +42,8 @@ from http.server import BaseHTTPRequestHandler
 
 VERSION = "1.0.0"
 PINNED_TO = "bryson.carter@gdit.com"
+PROTON_RE = re.compile(r"^[A-Za-z0-9._+\-]{1,64}@(proton\.me|protonmail\.com)$")
 FROM_NAME = "Bryson Carter"
-FROM_ADDR = "bryson.carter@protonmail.com"
 PATH = "/v1/gdit-notice"
 BRIDGE_HOST = "127.0.0.1"
 BODY_MAX = 16 * 1024
@@ -103,6 +103,14 @@ def label_ok(label: str) -> bool:
     return bool(LABEL_OK.fullmatch(label)) and len(label.split()) <= 4 and "  " not in label
 
 
+def over_cap(data: dict, now: float, per_hour: int, per_day: int, inflight_s: float) -> bool:
+    """L-2: sends still in flight count toward both caps, so parallel requests cannot overshoot."""
+    inflight = sum(1 for v in data["keys"].values()
+                   if v.get("status") == "sending" and now - float(v.get("at") or 0) < inflight_s)
+    hour = len([t for t in data["sends"] if now - t < 3600])
+    return hour + inflight >= per_hour or len(data["sends"]) + inflight >= per_day
+
+
 def notice_shape_ok(subject: str, text: str, body_html: str) -> str:
     """"" when the notice is exactly the CallCatch shape, else a short reason code."""
     if not isinstance(subject, str) or not isinstance(text, str) or not isinstance(body_html, str):
@@ -139,6 +147,14 @@ def _private_file(path: str) -> bool:
     return stat.S_ISREG(st.st_mode) and not (st.st_mode & 0o077)
 
 
+def parse_from(data: dict) -> str:
+    """F-1: the From address comes from config.json on the Mac mini, never from the public source."""
+    addr = str(data.get("from_addr") or "").strip().lower()
+    if not PROTON_RE.fullmatch(addr):
+        raise ValueError("from_addr must be the Proton Bridge address")
+    return addr
+
+
 def check_bind(raw: str) -> str:
     ip = ipaddress.ip_address(str(raw or "").strip())
     if ip.version != 4 or not ip.is_private or ip.is_loopback or ip.is_unspecified or ip.is_link_local:
@@ -173,6 +189,7 @@ def read_env_file(path: str) -> dict:
 
 class Config:
     def __init__(self, data: dict):
+        self.from_addr = parse_from(data)
         self.bind = check_bind(data.get("bind"))
         self.port = int(data.get("port") or 8443)
         if not 1024 <= self.port <= 65535:
@@ -224,14 +241,14 @@ def send_via_bridge(cfg, subject: str, text: str, body_html: str) -> tuple:
                 return False, "bridge-credentials"
             smtp.login(user, password)
             msg = EmailMessage()
-            msg["From"] = formataddr((FROM_NAME, FROM_ADDR))
+            msg["From"] = formataddr((FROM_NAME, cfg.from_addr))
             msg["To"] = PINNED_TO
             msg["Subject"] = subject
             msg["Date"] = formatdate(localtime=True)
             msg["Message-ID"] = make_msgid(domain="protonmail.com")
             msg.set_content(text)
             msg.add_alternative(body_html, subtype="html")
-            refused = smtp.send_message(msg, from_addr=FROM_ADDR, to_addrs=[PINNED_TO])
+            refused = smtp.send_message(msg, from_addr=cfg.from_addr, to_addrs=[PINNED_TO])
             if refused:
                 return False, "bridge-refused"
     except smtplib.SMTPAuthenticationError:
@@ -327,7 +344,7 @@ class Relay:
                 return 409, "in-flight", ref
             # A "sending" mark older than INFLIGHT_S means the relay died mid-send: send again
             # (at least once).  A duplicate work notice is harmless; a lost one is not.
-            if len([t for t in data["sends"] if now - t < 3600]) >= SEND_PER_HOUR or len(data["sends"]) >= SEND_PER_DAY:
+            if over_cap(data, now, SEND_PER_HOUR, SEND_PER_DAY, INFLIGHT_S):
                 return 429, "rate-limited", ref
             data["keys"][key] = {"status": "sending", "at": now, "body": digest}
             self._save(data)

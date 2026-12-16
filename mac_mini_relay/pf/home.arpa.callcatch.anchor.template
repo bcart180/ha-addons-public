@@ -2,5 +2,5 @@
 # Only the Home Assistant host may reach the CallCatch relays.  Everything else to these ports is dropped.
 ha_host = "REPLACE_HA_HOST_LAN_IPV4"
 mini = "REPLACE_MAC_MINI_LAN_IPV4"
-block drop in quick on en0 proto tcp from ! $ha_host to $mini port { 8443, 1026 }
-pass in quick on en0 proto tcp from $ha_host to $mini port { 8443, 1026 } flags S/SA keep state
+block drop in quick proto tcp from ! $ha_host to $mini port { 8443, 1026 }
+pass in quick proto tcp from $ha_host to $mini port { 8443, 1026 } flags S/SA keep state

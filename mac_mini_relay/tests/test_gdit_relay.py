@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import json
 import pathlib
+import re
 import socket
 import ssl
 import subprocess
@@ -21,6 +22,7 @@ sys.path.insert(0, str(HERE))
 import callcatch_gdit_relay as relay  # noqa: E402
 
 ADDON = HERE.parent / "voicemail" / "rootfs" / "app"
+TEST_FROM = "sender@protonmail.com"
 TOKEN = "t" * 20 + "0123456789abcdefXYZ-"
 REF = "CC-G0T01"
 NUM = "(555) 555-0142"
@@ -286,6 +288,8 @@ class BridgeCfg:
         self.bridge_port = port
         self.bridge_pin = pin
 
+    from_addr = TEST_FROM
+
     def bridge_credentials(self):
         return "bridge-user", "bridge-pass-not-real"
 
@@ -311,10 +315,10 @@ def test_bridge_pin_match_sends_from_bryson_to_the_pinned_address_only(tmp_path)
     assert (ok, code) == (True, "sent")
     assert fake.commands.index("STARTTLS") < fake.commands.index("AUTH")
     lowered = [c.lower() for c in fake.commands]
-    assert f"mail from:<{relay.FROM_ADDR}>" in lowered
+    assert f"mail from:<{TEST_FROM}>" in lowered
     assert [c for c in lowered if c.startswith("rcpt")] == [f"rcpt to:<{relay.PINNED_TO}>"]
     msg = fake.data.decode()
-    assert "From: Bryson Carter <bryson.carter@protonmail.com>" in msg
+    assert f"From: Bryson Carter <{TEST_FROM}>" in msg
     assert f"To: {relay.PINNED_TO}" in msg
 
 
@@ -392,7 +396,7 @@ def test_config_guards(tmp_path):
     env.write_text("PROTON_BRIDGE_USER=u\nPROTON_BRIDGE_PASS=p\n")
     env.chmod(0o600)
     cfg = {"bind": "10.0.1.72", "port": 8443, "allow": ["10.0.1.25"], "cert": crt, "key": key,
-           "token_file": str(loose), "bridge_pin": "ab" * 32, "bridge_env": str(env),
+           "token_file": str(loose), "bridge_pin": "ab" * 32, "from_addr": TEST_FROM, "bridge_env": str(env),
            "state_file": str(tmp_path / "s.json")}
     with pytest.raises(ValueError):
         relay.Config(cfg)  # world-readable token file
@@ -421,3 +425,73 @@ def test_logs_carry_no_pii(tmp_path, caplog):
     assert f"ref={REF} status=200 code=sent" in text
     assert "status=401 code=unauthorized" in text
     assert f"ref={REF} status=422 code=family-number" in text
+
+
+# ------------------------------------------------------------------ SA PR #96 gate: F-1, L-2
+@pytest.mark.parametrize("good", ["sender@protonmail.com", "Sender.Two@proton.me"])
+def test_f1_from_addr_accepts_proton_addresses(good):
+    assert relay.parse_from({"from_addr": good}) == good.lower()
+
+
+@pytest.mark.parametrize("bad", ["", None, "sender@example.com", "sender@protonmail.com.evil.test", "a b@proton.me",
+                                 "sender@protonmail", "@proton.me"])
+def test_f1_from_addr_refuses_anything_else(bad):
+    with pytest.raises(ValueError):
+        relay.parse_from({"from_addr": bad})
+
+
+def test_f1_source_readme_and_tests_carry_no_personal_address():
+    """Every Proton address in the relay sources is a placeholder (sender...) or a regex fragment (b@...)."""
+    assert not hasattr(relay, "FROM_ADDR")
+    here = pathlib.Path(__file__).resolve()
+    for path in (HERE / "callcatch_gdit_relay.py", HERE / "README.md", here, HERE / "config.example.json"):
+        for m in re.finditer(r"[A-Za-z0-9._+\-]+@(?:proton\.me|protonmail\.com)", path.read_text()):
+            local = m.group(0).split("@")[0].lower()
+            assert local.startswith("sender") or len(local) <= 1, path.name
+
+
+def test_l2_in_flight_sends_count_toward_the_caps():
+    now = 1_000_000.0
+    keys = {f"k{i}": {"status": "sending", "at": now - 1} for i in range(relay.SEND_PER_HOUR)}
+    assert relay.over_cap({"keys": keys, "sends": []}, now, relay.SEND_PER_HOUR, relay.SEND_PER_DAY, relay.INFLIGHT_S)
+    keys_stale = {f"k{i}": {"status": "sending", "at": now - relay.INFLIGHT_S - 1} for i in range(relay.SEND_PER_HOUR)}
+    assert not relay.over_cap({"keys": keys_stale, "sends": []}, now, relay.SEND_PER_HOUR, relay.SEND_PER_DAY,
+                              relay.INFLIGHT_S)
+    sends = [now - 7200] * (relay.SEND_PER_DAY - 1)
+    assert not relay.over_cap({"keys": {}, "sends": sends}, now, relay.SEND_PER_HOUR, relay.SEND_PER_DAY,
+                              relay.INFLIGHT_S)
+    assert relay.over_cap({"keys": {"a": {"status": "sending", "at": now}}, "sends": sends}, now, relay.SEND_PER_HOUR,
+                          relay.SEND_PER_DAY, relay.INFLIGHT_S)
+
+
+def test_l2_parallel_requests_cannot_overshoot_the_hourly_cap(tmp_path):
+    import time as _t
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def slow(subject, text, body_html):
+        calls.append(subject)
+        started.set()
+        release.wait(5)
+        return True, "sent"
+
+    r = relay.Relay(TOKEN.encode(), str(tmp_path / "state.json"), slow)
+    now = _t.time()
+    data = {"keys": {}, "sends": [now - 60] * (relay.SEND_PER_HOUR - 1)}
+    (tmp_path / "state.json").write_text(json.dumps(data))
+    results = {}
+
+    def first():
+        results["a"] = r.handle(raw({**notice(), "ref": "CC-AAAAA"}), "callcatch-gdit-CC-AAAAA")
+
+    th = threading.Thread(target=first)
+    th.start()
+    assert started.wait(5)
+    results["b"] = r.handle(raw({**notice(), "ref": "CC-BBBBB"}), "callcatch-gdit-CC-BBBBB")
+    release.set()
+    th.join(5)
+    assert results["a"][:2] == (200, "sent")
+    assert results["b"][:2] == (429, "rate-limited")
+    assert len(calls) == 1

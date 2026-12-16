@@ -34,7 +34,8 @@ Checks, in order, all fail closed:
    and the notice is sent again (at least once: a duplicate work notice is harmless, a lost one is not).
 9. Caps: 10 sends per hour, 30 per day (429, retryable in the add-on; the add-on drops it at 15 minutes).
 10. Proton Bridge SMTP on 127.0.0.1 only, STARTTLS required, Bridge certificate SHA-256 pinned before
-    login.  From: "Bryson Carter" <bryson.carter@protonmail.com>; envelope and To are the pinned address.
+    login.  From: "Bryson Carter" <the Proton Bridge address from config.json "from_addr", which must be a proton.me or
+    protonmail.com address>; envelope sender is the same; To is the pinned address.
     Bridge credentials are read at send time from ~/.config/proton-bridge.env (mode 600, never logged).
 
 Answers: 200 sent or duplicate; 400/403/413/415/422 refused (the add-on parks the job); 401; 409/429/502 retryable
