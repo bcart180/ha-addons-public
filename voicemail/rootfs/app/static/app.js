@@ -551,7 +551,11 @@
       const left = editMode
         ? `<input type="checkbox" class="edit-check" data-id="${esc(v.voicemail_id)}" ${selected.has(v.voicemail_id) ? "checked" : ""} aria-label="Select" />`
         : `<div class="${avatarClass}" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M12 12a5 5 0 1 0-5-5 5 5 0 0 0 5 5zm0 2c-4.4 0-8 2-8 4.5V21h16v-2.5C20 14 16.4 14 12 14z"/></svg></div>`;
-      const cbLabel = FOLLOWUP_LABEL[v.followup_state]
+      // 0.9.10: rows in Older (dated before the fixed cutoff) no longer show a green
+      // "Needs callback"; it reads as if they still need attention.
+      const stale = triageOf(v) === "older" && (v.followup_state || "needs_callback") === "needs_callback"
+        && v.callback_status !== "pending";
+      const cbLabel = stale ? "" : FOLLOWUP_LABEL[v.followup_state]
         || (v.callback_status === "pending" ? "Callback requested"
         : v.callback_status === "returned" ? "Returned"
         : v.callback_status === "failed" ? "Failed"
@@ -620,7 +624,10 @@
 
     $("d-when").textContent = formatPhones(`${v.caller_title === v.caller_pretty ? ((v.summary && v.summary.name) || "Unknown") : v.caller_title} — ${v.timestamp_display || v.date_display}`);
     const num = $("d-number");
-    num.textContent = formatPhones(v.caller_pretty || v.caller_title);
+    const numText = formatPhones(v.caller_pretty || v.caller_title).trim();
+    num.textContent = numText;
+    // 0.9.10: legacy calls with no number showed an empty pill; hide it.
+    num.classList.toggle("hidden", !/\d/.test(numText));
     const stirEl = $("d-stir");
     const stirText = stirLabel(v.stir);
     stirEl.textContent = stirText;

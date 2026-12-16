@@ -34,7 +34,9 @@ _SPEAKER = re.compile(r"^\s*(house|assistant|agent|caller)\s*:\s*(.*)$", re.I)
 # "x", "and", "then" or markup residue like "b/b". 7+ digits make a phone run.
 # Whitespace is collapsed and digits are normalized to ASCII first.
 _SEP = r"(?:[\W_]{0,8}|(?:[\W_]{0,4}[^\W\d_]{1,4}){1,2}[\W_]{0,4})"
-PHONE_RUN_RE = re.compile(r"\+?\d(?:" + _SEP + r"\d){6,}")
+# 0.9.10: a "(" right before the number ("(410) 555-0142") belongs to it and is
+# masked with it, so the display form adds only one "(": "(•••) •••-0142".
+PHONE_RUN_RE = re.compile(r"\(?\+?\d(?:" + _SEP + r"\d){6,}")
 # Callback detection stays strict (spoken numbers with plain separators).
 SPOKEN_RUN_RE = re.compile(r"\+?\d(?:[^\w]{0,3}\d|_{1,3}\d){6,}(?:\s*(?:x|ext\.?)\s*\d+)?", re.I)
 # Number-like tokens (digits mixed with O/o/I/l and punctuation only).

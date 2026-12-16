@@ -119,6 +119,32 @@ class Outbox:
                     out[status] += 1
         return out
 
+    def dead_jobs(self) -> list[dict]:
+        """0.9.10: dead jobs for /api/diag, with times and the failure code.
+        Kind, ref, code, attempts and ISO times only; never the payload."""
+        def iso(ts: Any) -> str:
+            try:
+                t = float(ts or 0)
+            except (TypeError, ValueError):
+                return ""
+            return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds") if t > 0 else ""
+
+        out = []
+        with exclusive_lock(self.lock_path):
+            for job in self._read()["jobs"].values():
+                if not isinstance(job, dict) or job.get("status") != "dead":
+                    continue
+                out.append({
+                    "kind": str(job.get("kind") or ""),
+                    "ref": str(job.get("ref") or ""),
+                    "code": str(job.get("last_code") or ""),
+                    "attempts": int(job.get("attempts") or 0),
+                    "created_at": iso(job.get("created_at")),
+                    "done_at": iso(job.get("done_at")),
+                })
+        out.sort(key=lambda j: j["done_at"] or j["created_at"])
+        return out
+
     def suppress_pending(self, clock: float | None = None, status: str = "dry_run",
                          created_before: float | None = None,
                          kinds: tuple[str, ...] | None = None) -> list[str]:

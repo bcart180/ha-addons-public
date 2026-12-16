@@ -83,7 +83,9 @@ def test_waiting_callbacks_are_unchanged(tmp_path):
     inbox_store.load_or_create_badge_cutoff(tmp_path, FIRST_START)
     queued_old = row(datetime(2026, 12, 1, 22, 3, tzinfo=timezone.utc), followup_state="queued")
     assert inbox_store.triage_bucket(queued_old, FIRST_START) == "waiting"
-    assert reminders.badge_count([queued_old], FIRST_START) == 1
+    # 0.9.10: the badge counts Needs action only, so a Waiting call is not on it.
+    assert reminders.badge_count([queued_old], FIRST_START) == 0
+    assert reminders.needs_bryson(queued_old, FIRST_START)  # still reminded
 
 
 def test_persistent_push_follows_the_badge_rule(tmp_path):

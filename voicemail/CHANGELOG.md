@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.10 — 2026-12-16
+
+Fixes from the HA User Tester pass on 0.9.9 (2026-12-16).
+
+- **Call email transcript: no more double "(".**  A number written as "(XXX) XXX-XXXX" was masked to "(•••NNNN" because the caller's "(" stayed, and the display step then added its own "(", giving "((•••) •••-NNNN".  mask_phone_runs now takes a "(" right before the number as part of the number, so the email reads "(•••) •••-NNNN".  XXX-XXX-XXXX, +1 XXX XXX XXXX and +1 (XXX) XXX-XXXX are unchanged.
+- **One badge number everywhere.**  The iPhone app-icon badge (and the sensor badge attribute) now counts only Needs action calls, the same number as the panel badge and the Home Base chip.  Before, it counted Needs action plus Waiting.  Waiting calls still get their reminders.  The fixed badge cutoff from 0.9.9 is unchanged.
+- **Panel polish.**  At 390 px, Edit mode no longer pushes the badge under the title.  A call with no number no longer shows an empty number pill.  Rows in Older no longer show the green "Needs callback" label.
+- **/api/diag lists dead outbox jobs** (outbox_dead: kind, ref, failure code, attempts, created and done times, no payload), so old failures can be told apart from new ones.
+
 ## 0.9.9 — 2026-12-15
 
 Chief of Staff decision (2026-12-15 20:29 ET).

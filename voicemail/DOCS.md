@@ -639,7 +639,7 @@ The username and password come from Bridge, Mailbox details (not the Proton acco
 
 ## Missed-call reminders and badge (0.9.3)
 
-- **Badge:** the Companion app-icon badge shows the number of calls that still need you (Needs action plus Waiting).  CallCatch sends a silent `delete_alert` badge update whenever that number changes.
+- **Badge:** the Companion app-icon badge shows the Needs action count, the same number as the panel badge and the Home Base chip (0.9.10; before 0.9.10 it was Needs action plus Waiting).  CallCatch sends a silent `delete_alert` badge update whenever that number changes.
 - **Buttons:** a new-call push has **Mark handled** (`CALLCATCH_HANDLED_CC-XXXXX`) and **Call back**, which opens CallCatch.  The number is never in the push.  Mark handled sets the call to done, closes any pending callback request, removes the notification and lowers the badge.
 - **Reminders:** an open call is re-sent with the same tag 2 hours after it arrives, then at 09:00 and 18:00 ET, at most 6 times.  Nothing is sent 21:00–08:00 ET.  Calls from before 0.9.3 are not reminded about.
 - **Gate:** every badge, reminder and clear send waits behind `input_boolean.callcatch_notify_dry_run`, the same as every other push.
