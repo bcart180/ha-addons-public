@@ -49,7 +49,7 @@ import telnyx_capture
 APP_DIR = pathlib.Path(__file__).resolve().parent
 STATIC = APP_DIR / "static"
 EXAMPLE = APP_DIR / "example_voicemails.json"
-VERSION = "0.9.9"
+VERSION = "0.9.10"
 AUDIO_LIMIT = 25 * 1024 * 1024
 SENSOR_RE = re.compile(r"sensor\.[a-z0-9_]+")
 RT = web.AppKey("rt", dict)
@@ -1927,6 +1927,7 @@ def agent_diag(app: web.Application) -> dict:
         "configured": bool(AGENT_TOKEN),
         "calls": states,
         "outbox": outbox.counts(),
+        "outbox_dead": outbox.dead_jobs(),  # 0.9.10: when and why each dead job failed
         "notices_expired": outbox.counts()["expired"],
         "mail_backend": MAIL_BACKEND,
         "mail_ready": mail_ready(),
