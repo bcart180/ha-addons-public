@@ -3065,7 +3065,7 @@ async def api_test_send(request: web.Request) -> web.Response:
 
     email: one "CallCatch TEST" message to mail_to, only through the smtp backend.
     gdit: one TEST: notice in the fixed GDIT shape through the Mac mini relay; refused while
-    gdit_work_copy is off, and still subject to the work-zone gate.  One per kind per 10 minutes.
+    gdit_work_copy is off.  The Work-zone gate is skipped for this admin test only.  One per kind per 10 minutes.
     Logs carry the kind and a code only."""
     import time
 
@@ -3113,8 +3113,9 @@ async def api_test_send(request: web.Request) -> web.Response:
             return reply(200 if ok else 502, ok, code)
 
         ref, payload = test_gdit_payload(now)
+        # Admin test: skip only the Work-zone gate (decision 2026-12-15 20:48 ET).
         sender = gdit_relay.relay_sender(lambda: _box(request.app).get("session"), GDIT_RELAY,
-                                         presence_check=lambda: read_work_presence(request.app))
+                                         presence_check=None, ignore_work_zone=True)
         ok, code, _retry = await sender({"ref": ref, "created_at": now, "payload": payload})
         return reply(200 if ok else 502, ok, code, ref=ref)
 

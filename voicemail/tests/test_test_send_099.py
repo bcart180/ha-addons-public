@@ -120,13 +120,20 @@ async def test_gdit_refused_while_work_copy_off(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_gdit_test_notice_has_fixed_shape_and_work_gate_applies(monkeypatch):
+async def test_gdit_test_notice_has_fixed_shape(monkeypatch):
     mod, _ = _load_server(monkeypatch)
     mod.GDIT_WORK_COPY = True
-    sender = _Sender((False, "not_at_work", False))
-    monkeypatch.setattr(mod.gdit_relay, "relay_sender", lambda *a, **k: sender)
+    sender = _Sender()
+    seen = {}
+
+    def factory(*a, **k):
+        seen.update(k)
+        return sender
+
+    monkeypatch.setattr(mod.gdit_relay, "relay_sender", factory)
     r = await mod.api_test_send(_Req({"kind": "gdit"}))
-    assert r.status == 502 and _body(r)["code"] == "not_at_work"
+    assert r.status == 200 and _body(r)["code"] == "sent"
+    assert seen.get("ignore_work_zone") is True
     job = sender.calls[0]
     p = job["payload"]
     assert p["subject"].startswith("TEST: Call from unknown caller at ")
@@ -159,3 +166,118 @@ async def test_kinds_have_separate_limits_and_logs_are_codes_only(monkeypatch, c
     logs = [x.getMessage() for x in caplog.records if "test_send" in x.getMessage()]
     assert logs and all(m.startswith("test_send kind=") for m in logs)
     assert not any("@" in m or "555" in m for m in logs)
+
+
+class _Resp:
+    def __init__(self, status):
+        self.status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _Session:
+    def __init__(self, status=200):
+        self.status = status
+        self.posts = []
+
+    def post(self, url, **kw):
+        self.posts.append((url, kw))
+        return _Resp(self.status)
+
+
+def _relay_cfg():
+    import gdit_relay
+    return gdit_relay.Config("https://10.0.0.5:8443", "t" * 40, "ab" * 32)
+
+
+async def _home():
+    return "home", []
+
+
+@pytest.mark.asyncio
+async def test_real_call_still_not_at_work_while_admin_test_delivers(monkeypatch):
+    """Decision 2026-12-15 20:48 ET: only the admin test skips the Work-zone gate."""
+    import time
+
+    import gdit_relay
+    import notify_render
+
+    mod, _ = _load_server(monkeypatch)
+    now = time.time()
+    ref, payload = mod.test_gdit_payload(now)
+    job = {"ref": ref, "created_at": now, "payload": payload}
+
+    # Real-call sender, built the way build_senders builds it: away from Work -> not_at_work, no POST.
+    real_sess = _Session()
+    real = gdit_relay.relay_sender(lambda: real_sess, _relay_cfg(), presence_check=_home)
+    assert await real(job) == (False, "not_at_work", False)
+    assert real_sess.posts == []
+    # A job cannot ask to skip the gate.
+    assert await real({**job, "ignore_work_zone": True}) == (False, "not_at_work", False)
+    assert real_sess.posts == []
+
+    # Admin test path through the endpoint, with Bryson at home: delivered once.
+    mod.GDIT_WORK_COPY = True
+    test_sess = _Session()
+    mod._box(mod.make_app())["session"] = test_sess
+    app = mod.make_app()
+    mod._box(app)["session"] = test_sess
+
+    async def home_presence(_app):
+        return "home", []
+
+    monkeypatch.setattr(mod, "read_work_presence", home_presence)
+    monkeypatch.setattr(mod, "GDIT_RELAY", _relay_cfg())
+    req = _Req({"kind": "gdit"})
+    req.app = app
+    r = await mod.api_test_send(req)
+    assert r.status == 200 and _body(r)["code"] == "sent"
+    assert len(test_sess.posts) == 1
+    url, kw = test_sess.posts[0]
+    assert url == "https://10.0.0.5:8443/v1/gdit-notice"
+    assert kw["json"]["subject"].startswith("TEST: ")
+    assert kw["headers"]["Authorization"] == "Bearer " + "t" * 40
+    assert notify_render.GDIT_NOTE in kw["json"]["text"]
+
+
+@pytest.mark.asyncio
+async def test_admin_test_keeps_every_other_relay_guard(monkeypatch):
+    import time
+
+    import gdit_relay
+
+    mod, _ = _load_server(monkeypatch)
+    now = time.time()
+    ref, payload = mod.test_gdit_payload(now)
+    sess = _Session()
+    send = gdit_relay.relay_sender(lambda: sess, _relay_cfg(), presence_check=None, ignore_work_zone=True)
+    # stale
+    assert await send({"ref": ref, "created_at": now - 3600, "payload": payload}) == (False, "stale", False)
+    # shape: a synopsis line is refused
+    bad = {**payload, "text": payload["text"] + "\n\nextra"}
+    assert await send({"ref": ref, "created_at": now, "payload": bad}) == (False, "blocked-payload", False)
+    # recipient pinned
+    wrong = {**payload, "to": ["someone@example.com"]}
+    assert await send({"ref": ref, "created_at": now, "payload": wrong}) == (False, "blocked-payload", False)
+    assert sess.posts == []
+    # only the literal True skips the gate
+    strict = gdit_relay.relay_sender(lambda: sess, _relay_cfg(), presence_check=_home, ignore_work_zone="yes")
+    assert await strict({"ref": ref, "created_at": now, "payload": payload}) == (False, "not_at_work", False)
+
+
+def test_only_the_test_path_passes_ignore_work_zone():
+    import inspect
+
+    import gdit_relay
+
+    src = (ROOT / "server.py").read_text()
+    assert src.count("ignore_work_zone") == 1
+    start = src.index("async def api_test_send")
+    end = src.index("\ndef ", start + 10)
+    assert "ignore_work_zone=True" in src[start:end]
+    param = inspect.signature(gdit_relay.relay_sender).parameters["ignore_work_zone"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY and param.default is False
